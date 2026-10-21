@@ -3,9 +3,25 @@
 # ==============================================================================
 # SCRIPT: epass
 # DESCRIPTION:
-#   An interactive utility designed to parse raw configuration blocks or environment
-#   variables and securely commit them as multi-line environment blobs into 'gopass'
-#   using GPG encryption.
+#   An environment and secret management utility for interactive containerized
+#   workflows. Wraps gopass (GPG backend, plain filesystem storage — no git)
+#   to store multi-line credential blobs via a masked paste, keeping them out
+#   of shell history, terminal scrollback, and plaintext files like
+#   ~/.aws/credentials. Storage is ephemeral: the store and its identity live
+#   and die with the container. Access is time-boxed via gpg-agent TTL caching
+#   (--ttl/--max-ttl), and shell helpers (eload/ezap/elist/eshow/elock) can be
+#   installed to ~/.epassrc for injecting credentials without ever displaying
+#   or copy-pasting them.
+#
+#   epass is interactive-only by design, on purpose — not an oversight. Every
+#   input path (masked paste, destination selection, GPG passphrase entry)
+#   requires a human at a real TTY. There is no flag, env var, or stdin mode
+#   for driving epass programmatically, including from AI/agentic tooling.
+#   That's a deliberate security boundary: any non-interactive input channel
+#   would mean plaintext credentials passing through some other mechanism
+#   (an argument, a file, a pipe) to reach epass in the first place — which
+#   reintroduces exactly the exposure this tool exists to eliminate. Automate
+#   around epass if you like, but not through it.
 # ==============================================================================
 #
 
@@ -59,27 +75,16 @@ def parse_ttl_hours(value):
     return number * multiplier
 
 
-class Color:
-    def __init__(self, scheme="SOLAR"):
-        if scheme.upper() == "DEFAULT":
-            self.HEADER = '\033[1;34m'
-            self.PROMPT = '\033[36m'
-            self.SUCCESS = '\033[32m'
-            self.WARNING = '\033[33m'
-            self.ERROR = '\033[31m'
-            self.DIM = '\033[2m'
-            self.RESET = '\033[0m'
-        elif scheme.upper() == "SOLAR":
-            self.HEADER = '\033[1;35m'
-            self.PROMPT = '\033[36m'
-            self.SUCCESS = '\033[32m'
-            self.WARNING = '\033[1;33m'
-            self.ERROR = '\033[1;31m'
-            self.DIM = '\033[37m'
-            self.RESET = '\033[0m'
-
-
-Color = Color(scheme="SOLAR")
+# Terminal color codes for epass's own output (the ~/.epassrc shell helpers
+# carry an independent copy of the same palette, since they run in a
+# separate process with no access to these Python constants).
+C_HEADER = '\033[1;35m'
+C_PROMPT = '\033[36m'
+C_SUCCESS = '\033[32m'
+C_WARNING = '\033[1;33m'
+C_ERROR = '\033[1;31m'
+C_DIM = '\033[37m'
+C_RESET = '\033[0m'
 
 
 def install_shell_wrapper(exit_after=True):
@@ -93,56 +98,67 @@ def install_shell_wrapper(exit_after=True):
 
     function_block = (
         "# === epass shell suite ===\n"
+        "if [ -t 1 ]; then\n"
+        "    _EPASS_HEADER=$'\\033[1;35m'\n"
+        "    _EPASS_PROMPT=$'\\033[36m'\n"
+        "    _EPASS_SUCCESS=$'\\033[32m'\n"
+        "    _EPASS_WARNING=$'\\033[1;33m'\n"
+        "    _EPASS_ERROR=$'\\033[1;31m'\n"
+        "    _EPASS_DIM=$'\\033[37m'\n"
+        "    _EPASS_RESET=$'\\033[0m'\n"
+        "else\n"
+        '    _EPASS_HEADER=""; _EPASS_PROMPT=""; _EPASS_SUCCESS=""; _EPASS_WARNING=""; _EPASS_ERROR=""; _EPASS_DIM=""; _EPASS_RESET=""\n'
+        "fi\n\n"
         "ehelp() {\n"
-        '    echo "epass shell helper commands:"\n'
-        '    echo "  eload <path>   - Inject credentials into shell env"\n'
-        '    echo "  ezap <path>    - Unset injected environment variables"\n'
-        '    echo "  elist          - List all available secret paths"\n'
-        '    echo "  eshow <path>   - View raw credential exports"\n'
-        '    echo "  elock          - Purge GPG passphrase cache immediately"\n'
-        '    echo "  ehelp          - Display this help menu"\n'
+        '    echo "${_EPASS_HEADER}epass shell helper commands:${_EPASS_RESET}"\n'
+        '    echo "  ${_EPASS_PROMPT}eload <path>${_EPASS_RESET}   - Inject credentials into shell env"\n'
+        '    echo "  ${_EPASS_PROMPT}ezap <path>${_EPASS_RESET}    - Unset injected environment variables"\n'
+        '    echo "  ${_EPASS_PROMPT}elist${_EPASS_RESET}          - List all available secret paths"\n'
+        '    echo "  ${_EPASS_PROMPT}eshow <path>${_EPASS_RESET}   - View raw credential exports"\n'
+        '    echo "  ${_EPASS_PROMPT}elock${_EPASS_RESET}          - Purge GPG passphrase cache immediately"\n'
+        '    echo "  ${_EPASS_PROMPT}ehelp${_EPASS_RESET}          - Display this help menu"\n'
         "}\n\n"
         "eload() {\n"
-        '    if [ -z "$1" ]; then echo "Usage: eload <path> (e.g., eload aws/dev)"; return 1; fi\n'
+        '    if [ -z "$1" ]; then echo "${_EPASS_WARNING}Usage: eload <path> (e.g., eload aws/dev)${_EPASS_RESET}"; return 1; fi\n'
         '    local __epass_env\n'
         '    __epass_env=$(gopass show "$1" 2>/dev/null)\n'
         '    if [ $? -ne 0 ] || [ -z "$__epass_env" ]; then\n'
-        '        echo "✗ Failed to load credentials from $1"\n'
+        '        echo "${_EPASS_ERROR}✗ Failed to load credentials from $1${_EPASS_RESET}"\n'
         '        return 1\n'
         '    fi\n'
-        '    eval "$__epass_env" && echo "✓ Loaded credentials from $1"\n'
+        '    eval "$__epass_env" && echo "${_EPASS_SUCCESS}✓ Loaded credentials from $1${_EPASS_RESET}"\n'
         "}\n\n"
         "ezap() {\n"
-        '    if [ -z "$1" ]; then echo "Usage: ezap <path> (e.g., ezap aws/dev)"; return 1; fi\n'
+        '    if [ -z "$1" ]; then echo "${_EPASS_WARNING}Usage: ezap <path> (e.g., ezap aws/dev)${_EPASS_RESET}"; return 1; fi\n'
         '    local keys\n'
         '    keys=$(gopass show "$1" 2>/dev/null | grep -E \'^export \' | sed -E \'s/export ([A-Za-z0-9_]+)=.*/\\1/\')\n'
         '    if [ -n "$keys" ]; then\n'
         '        for k in $keys; do unset "$k"; done\n'
-        '        echo "✓ Unset credentials from $1"\n'
+        '        echo "${_EPASS_SUCCESS}✓ Unset credentials from $1${_EPASS_RESET}"\n'
         '    else\n'
-        '        echo "No export keys found at: $1"\n'
+        '        echo "${_EPASS_WARNING}No export keys found at: $1${_EPASS_RESET}"\n'
         '    fi\n'
         "}\n\n"
         "elist() {\n"
-        '    echo "Available epass credential paths:"\n'
+        '    echo "${_EPASS_HEADER}Available epass credential paths:${_EPASS_RESET}"\n'
         '    gopass list --flat 2>/dev/null | grep -v "healthcheck/"\n'
         "}\n\n"
         "eshow() {\n"
-        '    if [ -z "$1" ]; then echo "Usage: eshow <path> (e.g., eshow aws/dev)"; return 1; fi\n'
+        '    if [ -z "$1" ]; then echo "${_EPASS_WARNING}Usage: eshow <path> (e.g., eshow aws/dev)${_EPASS_RESET}"; return 1; fi\n'
         '    gopass show "$1"\n'
         "}\n\n"
         "elock() {\n"
         '    gpgconf --reload gpg-agent\n'
-        '    echo "✓ Purged GPG cache (epass locked)."\n'
+        '    echo "${_EPASS_SUCCESS}✓ Purged GPG cache (epass locked).${_EPASS_RESET}"\n'
         "}\n"
     )
 
     try:
         with open(epassrc_path, "w") as f:
             f.write(function_block)
-        print(f"{Color.SUCCESS}✓ Installed epass shell helper functions to ~/.epassrc{Color.RESET}")
+        print(f"{C_SUCCESS}✓ Installed epass shell helper functions to ~/.epassrc{C_RESET}")
     except Exception as e:
-        print(f"{Color.ERROR}Failed to write ~/.epassrc: {e}{Color.RESET}")
+        print(f"{C_ERROR}Failed to write ~/.epassrc: {e}{C_RESET}")
         sys.exit(1)
 
     shell_bin = os.environ.get("SHELL", "")
@@ -158,36 +174,36 @@ def install_shell_wrapper(exit_after=True):
                 existing_content = f.read()
 
         if "# === Added by epass ===" in existing_content or "source ~/.epassrc" in existing_content:
-            print(f"{Color.DIM}~/.epassrc loader is already present in {rc_file}.{Color.RESET}")
+            print(f"{C_DIM}~/.epassrc loader is already present in {rc_file}.{C_RESET}")
             linked_in_rc = True
         else:
             with open(rc_path, "a") as f:
                 f.write(source_line)
-            print(f"{Color.SUCCESS}✓ Added 'source ~/.epassrc' loader to {rc_file}.{Color.RESET}")
+            print(f"{C_SUCCESS}✓ Added 'source ~/.epassrc' loader to {rc_file}.{C_RESET}")
             linked_in_rc = True
     except (PermissionError, OSError):
-        print(f"{Color.WARNING}Notice: Could not append to {rc_file} due to permission limits.{Color.RESET}")
+        print(f"{C_WARNING}Notice: Could not append to {rc_file} due to permission limits.{C_RESET}")
 
-    print(f"\n{Color.PROMPT}Activation instructions:{Color.RESET}")
+    print(f"\n{C_PROMPT}Activation instructions:{C_RESET}")
     if linked_in_rc:
         print(f"  Run 'source {rc_file}' or 'source ~/.epassrc' to activate immediately.")
     else:
         print(f"  Run 'source ~/.epassrc' directly or include 'source ~/.epassrc' in your shell environment.")
 
     print(f"\nAvailable commands:")
-    print(f"  {Color.HEADER}eload <path>{Color.RESET}   - Inject credentials into shell env")
-    print(f"  {Color.HEADER}ezap <path>{Color.RESET}    - Unset injected environment variables")
-    print(f"  {Color.HEADER}elist{Color.RESET}          - List all available secret paths")
-    print(f"  {Color.HEADER}eshow <path>{Color.RESET}   - View raw credential exports")
-    print(f"  {Color.HEADER}elock{Color.RESET}          - Purge GPG passphrase cache immediately")
-    print(f"  {Color.HEADER}ehelp{Color.RESET}          - Display help menu\n")
+    print(f"  {C_HEADER}eload <path>{C_RESET}   - Inject credentials into shell env")
+    print(f"  {C_HEADER}ezap <path>{C_RESET}    - Unset injected environment variables")
+    print(f"  {C_HEADER}elist{C_RESET}          - List all available secret paths")
+    print(f"  {C_HEADER}eshow <path>{C_RESET}   - View raw credential exports")
+    print(f"  {C_HEADER}elock{C_RESET}          - Purge GPG passphrase cache immediately")
+    print(f"  {C_HEADER}ehelp{C_RESET}          - Display help menu\n")
     if exit_after:
         sys.exit(0)
 
 
 def reset_epass():
     """Wipes gopass stores and deletes the gopass@local GPG keypair."""
-    print(f"\n{Color.WARNING}Resetting epass configuration and gopass stores...{Color.RESET}")
+    print(f"\n{C_WARNING}Resetting epass configuration and gopass stores...{C_RESET}")
 
     paths_to_wipe = [
         "~/.config/gopass",
@@ -199,7 +215,7 @@ def reset_epass():
         expanded = os.path.expanduser(path)
         if os.path.exists(expanded):
             shutil.rmtree(expanded, ignore_errors=True)
-            print(f" {Color.DIM}✓ Removed {expanded}{Color.RESET}")
+            print(f" {C_DIM}✓ Removed {expanded}{C_RESET}")
 
     try:
         res = subprocess.run(['gpg', '--list-secret-keys', '--with-colons', 'gopass@local'], capture_output=True, text=True)
@@ -209,11 +225,14 @@ def reset_epass():
             subprocess.run(['gpg', '--batch', '--yes', '--delete-secret-and-public-keys', fpr], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         subprocess.run(['gpg', '--yes', '--delete-secret-and-public-keys', 'gopass@local'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        print(f" {Color.DIM}✓ Removed GPG keypair 'gopass@local'{Color.RESET}")
+        print(f" {C_DIM}✓ Removed GPG keypair 'gopass@local'{C_RESET}")
     except Exception:
         pass
 
-    print(f"\n{Color.SUCCESS}✓ Reset complete. Run 'epass' again to re-initialize setup.{Color.RESET}\n")
+    print(f"\n{C_SUCCESS}✓ Reset complete. Run 'epass' again to re-initialize setup.{C_RESET}")
+    print(f"{C_DIM}Note: --reset only removes credential material (the store and the GPG key).{C_RESET}")
+    print(f"{C_DIM}It leaves ~/.epassrc and its loader line in .bashrc/.zshrc in place — neither")
+    print(f"holds any secret material, and --reset isn't intended as a full uninstaller.{C_RESET}\n")
     sys.exit(0)
 
 
@@ -228,31 +247,70 @@ def format_hours(hours):
     return f"{hours:.0f}h" if hours == int(hours) else f"{hours:.2f}h"
 
 
-def read_configured_ttl_hours():
+def read_configured_ttl_seconds():
     """
     Reads back whatever default-cache-ttl / max-cache-ttl are currently set in
-    ~/.gnupg/gpg-agent.conf, in hours. Returns (ttl_hours, max_ttl_hours), with
-    None for either value that isn't present (e.g. no prior epass run yet).
+    ~/.gnupg/gpg-agent.conf, in seconds (exact integers — used for comparison,
+    so this avoids the float-rounding pitfalls of comparing hours directly).
+    Returns (ttl_seconds, max_ttl_seconds), with None for either value that
+    isn't present (e.g. no prior epass run yet).
     """
     agent_conf = os.path.expanduser("~/.gnupg/gpg-agent.conf")
-    ttl_hours = None
-    max_ttl_hours = None
+    ttl_seconds = None
+    max_ttl_seconds = None
     if os.path.exists(agent_conf):
         with open(agent_conf, "r") as f:
             for line in f:
                 stripped = line.strip()
                 m = re.match(r'^default-cache-ttl\s+(\d+)', stripped)
                 if m:
-                    ttl_hours = int(m.group(1)) / 3600
+                    ttl_seconds = int(m.group(1))
                 m = re.match(r'^max-cache-ttl\s+(\d+)', stripped)
                 if m:
-                    max_ttl_hours = int(m.group(1)) / 3600
+                    max_ttl_seconds = int(m.group(1))
+    return ttl_seconds, max_ttl_seconds
+
+
+def read_configured_ttl_hours():
+    """Same as read_configured_ttl_seconds(), expressed in hours."""
+    ttl_seconds, max_ttl_seconds = read_configured_ttl_seconds()
+    ttl_hours = ttl_seconds / 3600 if ttl_seconds is not None else None
+    max_ttl_hours = max_ttl_seconds / 3600 if max_ttl_seconds is not None else None
     return ttl_hours, max_ttl_hours
 
 
-def configure_gpg_agent(ttl_hours=1, max_ttl_hours=4):
-    """Configures gpg-agent to cache passphrases across runs using custom TTLs."""
-    gnupg_dir = os.path.expanduser("~/.gnupg")
+# Default locations epass currently assumes for gopass's homedir and store,
+# and GPG's homedir. epass today only knows how to work against these fixed,
+# container-local defaults under a single freshly-generated gopass@local
+# identity.
+#
+# TODO(mounted-store): a planned future mode will point epass at a
+# pre-existing gopass store + GPG identity bind-mounted in from the host
+# (one store/identity per app or account, for real cryptographic isolation
+# between containers — see project notes). That mode couldn't reuse these
+# as fixed defaults; it would need its own store path and its own
+# GNUPGHOME passed through explicitly, not the shared ones below. Deferred:
+# a prior attempt at this hit real friction getting GnuPG (keys, agent,
+# homedir) to behave cleanly against a bind-mounted, possibly-read-only
+# store. age was considered as a simpler alternative for that case, but
+# age has no session/passphrase caching, which would break --ttl entirely —
+# so GnuPG stays the encryption backend, and the mounted-store support is
+# still a TODO, not yet implemented. The constants and functions below are
+# structured so that work has an obvious seam later, but no new behavior
+# exists yet.
+DEFAULT_GNUPG_HOME = os.path.expanduser("~/.gnupg")
+DEFAULT_GOPASS_CONFIG = os.path.expanduser("~/.config/gopass/config")
+DEFAULT_GOPASS_STORE = os.path.expanduser("~/.local/share/gopass/stores/root")
+
+
+def configure_gpg_agent(ttl_hours=1, max_ttl_hours=4, gnupg_home=None):
+    """Configures gpg-agent to cache passphrases across runs using custom TTLs.
+
+    TODO(mounted-store): accepts gnupg_home so a future per-store identity
+    (see module-level TODO above) can point this at a scoped GNUPGHOME
+    instead of the shared default — not yet used by any caller.
+    """
+    gnupg_dir = gnupg_home or DEFAULT_GNUPG_HOME
     os.makedirs(gnupg_dir, mode=0o700, exist_ok=True)
 
     agent_conf = os.path.join(gnupg_dir, "gpg-agent.conf")
@@ -296,31 +354,69 @@ def configure_gpg_agent(ttl_hours=1, max_ttl_hours=4):
 
     try:
         subprocess.run(['gpgconf', '--reload', 'gpg-agent'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        print(f"{Color.DIM}✓ Configured gpg-agent cache duration to {format_hours(ttl_hours)} (max {format_hours(max_ttl_hours)}). Customize via --ttl and --max-ttl.{Color.RESET}")
+        print(f"{C_DIM}✓ Configured gpg-agent cache duration to {format_hours(ttl_hours)} (max {format_hours(max_ttl_hours)}). Customize via --ttl and --max-ttl.{C_RESET}")
     except Exception:
         pass
 
 
-def ensure_gpg_identity():
-    """Ensures gopass@local key exists with encryption subkeys, prompting user for passphrase if absent."""
-    res = subprocess.run(['gpg', '--list-secret-keys', 'gopass@local'], capture_output=True, text=True)
+def apply_ttl(ttl_hours, max_ttl_hours, gnupg_home=None):
+    """
+    Applies the given TTL settings via configure_gpg_agent(), but ONLY if they
+    differ from what's already configured.
+
+    BUGFIX: configure_gpg_agent() calls `gpgconf --reload gpg-agent`, which
+    sends the agent a SIGHUP — and per GnuPG's own docs, reloading (or
+    restarting) gpg-agent clears its cached passphrases, same as an explicit
+    --forget. Previously this ran on every single epass invocation, even when
+    the resolved TTL (see the sticky --ttl/--max-ttl logic) was identical to
+    what was already set — silently wiping out an active passphrase cache on
+    every run and forcing re-entry, which defeated the whole point of caching
+    across multiple paste operations in one session. Comparing in whole
+    seconds (not hours) avoids float-rounding false positives.
+    """
+    desired_ttl_seconds = int(ttl_hours * 3600)
+    desired_max_ttl_seconds = int(max_ttl_hours * 3600)
+    configured_ttl_seconds, configured_max_ttl_seconds = read_configured_ttl_seconds()
+
+    if (configured_ttl_seconds == desired_ttl_seconds
+            and configured_max_ttl_seconds == desired_max_ttl_seconds):
+        print(f"{C_DIM}✓ gpg-agent cache duration already set to {format_hours(ttl_hours)} "
+              f"(max {format_hours(max_ttl_hours)}) — leaving the active cache untouched.{C_RESET}")
+        return
+
+    configure_gpg_agent(ttl_hours=ttl_hours, max_ttl_hours=max_ttl_hours, gnupg_home=gnupg_home)
+
+
+def ensure_gpg_identity(gnupg_home=None):
+    """Ensures gopass@local key exists with encryption subkeys, prompting user for passphrase if absent.
+
+    TODO(mounted-store): accepts gnupg_home for the same reason as
+    configure_gpg_agent above — not yet used by any caller. When None
+    (today's only actual usage), GPG falls back to its own default
+    homedir (~/.gnupg), exactly as before this parameter was added.
+    """
+    env = os.environ.copy()
+    if gnupg_home:
+        env["GNUPGHOME"] = gnupg_home
+
+    res = subprocess.run(['gpg', '--list-secret-keys', 'gopass@local'], capture_output=True, text=True, env=env)
     if res.returncode == 0:
         return
 
-    print(f"\n{Color.HEADER}No GPG identity found for 'gopass@local'. Initializing new key...{Color.RESET}")
+    print(f"\n{C_HEADER}No GPG identity found for 'gopass@local'. Initializing new key...{C_RESET}")
 
     while True:
-        pass1 = getpass.getpass(f"{Color.PROMPT}Set passphrase for gopass@local GPG key: {Color.RESET}")
+        pass1 = getpass.getpass(f"{C_PROMPT}Set passphrase for gopass@local GPG key: {C_RESET}")
         if not pass1:
-            print(f"{Color.ERROR}Passphrase cannot be empty.{Color.RESET}")
+            print(f"{C_ERROR}Passphrase cannot be empty.{C_RESET}")
             continue
-        pass2 = getpass.getpass(f"{Color.PROMPT}Confirm passphrase: {Color.RESET}")
+        pass2 = getpass.getpass(f"{C_PROMPT}Confirm passphrase: {C_RESET}")
         if pass1 != pass2:
-            print(f"{Color.ERROR}Passphrases do not match. Please try again.{Color.RESET}")
+            print(f"{C_ERROR}Passphrases do not match. Please try again.{C_RESET}")
             continue
         break
 
-    print(f"{Color.DIM}Generating GPG keypair and encryption subkey for gopass@local...{Color.RESET}")
+    print(f"{C_DIM}Generating GPG keypair and encryption subkey for gopass@local...{C_RESET}")
 
     # BUGFIX: the previous implementation passed the passphrase as a literal
     # CLI argument ('--passphrase', pass1). That briefly exposes the master
@@ -333,11 +429,11 @@ def ensure_gpg_identity():
     ]
 
     try:
-        subprocess.run(cmd, input=pass1, text=True, check=True, capture_output=True)
-        print(f"{Color.SUCCESS}✓ GPG identity and encryption subkey generated successfully.{Color.RESET}")
+        subprocess.run(cmd, input=pass1, text=True, check=True, capture_output=True, env=env)
+        print(f"{C_SUCCESS}✓ GPG identity and encryption subkey generated successfully.{C_RESET}")
     except subprocess.CalledProcessError as e:
         err = e.stderr if isinstance(e.stderr, str) else (e.stderr.decode() if e.stderr else str(e))
-        print(f"{Color.ERROR}Failed to generate GPG key: {err}{Color.RESET}")
+        print(f"{C_ERROR}Failed to generate GPG key: {err}{C_RESET}")
         sys.exit(1)
     finally:
         pass1 = None
@@ -359,47 +455,70 @@ def disable_gopass_autosync():
         pass
 
 
-def setup_gopass(ttl_hours=1, max_ttl_hours=4):
-    """Verifies gopass capability and initializes store with GPG backend if needed."""
-    print(f"{Color.HEADER}Verifying gopass capability and GPG store status...{Color.RESET}")
+def _verify_store_writable(test_path="healthcheck/probe"):
+    """
+    Confirms the store is initialized and usable by inserting and then
+    removing a throwaway probe entry.
 
-    config_file = os.path.expanduser("~/.config/gopass/config")
-    default_store_path = os.path.expanduser("~/.local/share/gopass/stores/root")
+    TODO(mounted-store): this assumes write access, which won't hold for a
+    bind-mounted, pre-populated store the mounted-store mode would use —
+    those may well be mounted read-only, since the container's job there is
+    to read pre-provisioned secrets, not write new ones. A future version
+    will need a read-only-safe check (e.g. a plain `gopass list`) for that
+    case instead of assuming every store must support insert/rm. Extracted
+    into its own function now so that future check has an obvious place to
+    plug in without restructuring setup_gopass() itself.
+    """
+    try:
+        subprocess.run(
+            ['gopass', 'insert', '--multiline', '--force', test_path],
+            input="probe_status_ok\n", text=True, capture_output=True, check=True
+        )
+        subprocess.run(['gopass', 'rm', '--force', test_path], capture_output=True, check=True)
+        return True
+    except subprocess.CalledProcessError:
+        return False
+
+
+def setup_gopass(ttl_hours=1, max_ttl_hours=4):
+    """Verifies gopass capability and initializes store with GPG backend if needed.
+
+    TODO(mounted-store): this only knows how to verify-or-freshly-initialize
+    the single default gopass@local store/identity at the fixed locations
+    above. Supporting a pre-existing, bind-mounted store + identity (see
+    module-level TODO) will need a distinct code path here rather than
+    always assuming "not found yet" means "create one."
+    """
+    print(f"{C_HEADER}Verifying gopass capability and GPG store status...{C_RESET}")
+
+    config_file = DEFAULT_GOPASS_CONFIG
+    default_store_path = DEFAULT_GOPASS_STORE
 
     try:
         subprocess.run(['gopass', 'version'], capture_output=True, check=True)
     except (FileNotFoundError, subprocess.CalledProcessError):
-        print(f"{Color.ERROR}Critical: 'gopass' binary is not installed or accessible in PATH.{Color.RESET}")
+        print(f"{C_ERROR}Critical: 'gopass' binary is not installed or accessible in PATH.{C_RESET}")
         sys.exit(1)
 
     is_fully_functional = False
     if os.path.exists(config_file) and os.path.exists(default_store_path):
-        try:
-            test_path = "healthcheck/probe"
-            subprocess.run(
-                ['gopass', 'insert', '--multiline', '--force', test_path],
-                input="probe_status_ok\n", text=True, capture_output=True, check=True
-            )
-            subprocess.run(['gopass', 'rm', '--force', test_path], capture_output=True, check=True)
-            is_fully_functional = True
-        except subprocess.CalledProcessError:
-            is_fully_functional = False
+        is_fully_functional = _verify_store_writable()
 
     if is_fully_functional:
-        configure_gpg_agent(ttl_hours=ttl_hours, max_ttl_hours=max_ttl_hours)
+        apply_ttl(ttl_hours=ttl_hours, max_ttl_hours=max_ttl_hours)
         disable_gopass_autosync()
-        print(f"{Color.SUCCESS}Gopass store verified, active, and fully writeable.{Color.RESET}\n")
+        print(f"{C_SUCCESS}Gopass store verified, active, and fully writeable.{C_RESET}\n")
     else:
-        print(f"\n{Color.WARNING}Gopass store is uninitialized or inaccessible.{Color.RESET}")
-        confirm = input(f"{Color.PROMPT}Initialize a new gopass store with GPG encryption? [y/N]: {Color.RESET}").strip().lower()
+        print(f"\n{C_WARNING}Gopass store is uninitialized or inaccessible.{C_RESET}")
+        confirm = input(f"{C_PROMPT}Initialize a new gopass store with GPG encryption? [y/N]: {C_RESET}").strip().lower()
         if confirm != 'y':
-            print(f"{Color.ERROR}Aborting setup.{Color.RESET}")
+            print(f"{C_ERROR}Aborting setup.{C_RESET}")
             sys.exit(1)
 
-        configure_gpg_agent(ttl_hours=ttl_hours, max_ttl_hours=max_ttl_hours)
+        apply_ttl(ttl_hours=ttl_hours, max_ttl_hours=max_ttl_hours)
         ensure_gpg_identity()
 
-        print(f"{Color.DIM}Initializing gopass vault with gopass@local identity...{Color.RESET}")
+        print(f"{C_DIM}Initializing gopass vault with gopass@local identity...{C_RESET}")
         try:
             # --storage=fs avoids gopass's default gitfs backend, which needs git
             # commit-author metadata (user.name/user.email) and prompts for it
@@ -410,9 +529,9 @@ def setup_gopass(ttl_hours=1, max_ttl_hours=4):
             # git history would otherwise retain old ciphertext after rotation.
             subprocess.run(['gopass', 'init', '--storage=fs', 'gopass@local'], check=True)
             disable_gopass_autosync()
-            print(f"\n{Color.SUCCESS}Gopass vault setup successfully initialized.{Color.RESET}\n")
+            print(f"\n{C_SUCCESS}Gopass vault setup successfully initialized.{C_RESET}\n")
         except subprocess.CalledProcessError:
-            print(f"\n{Color.ERROR}Initialization workflow failed.{Color.RESET}")
+            print(f"\n{C_ERROR}Initialization workflow failed.{C_RESET}")
             sys.exit(1)
 
         # First time this vault has been set up in this environment — this is the
@@ -423,16 +542,16 @@ def setup_gopass(ttl_hours=1, max_ttl_hours=4):
         epassrc_path = os.path.expanduser("~/.epassrc")
         if not os.path.exists(epassrc_path):
             install_choice = input(
-                f"{Color.PROMPT}Install epass shell helpers (eload, ezap, elist, eshow, elock) to ~/.epassrc? [Y/n]: {Color.RESET}"
+                f"{C_PROMPT}Install epass shell helpers (eload, ezap, elist, eshow, elock) to ~/.epassrc? [Y/n]: {C_RESET}"
             ).strip().lower()
             if install_choice not in ('n', 'no'):
                 install_shell_wrapper(exit_after=False)
 
 
 def capture_masked_paste():
-    print(f"{Color.HEADER}Please paste your variables to store in key=value format{Color.RESET}")
-    print(f"{Color.DIM}--> Press Enter + Ctrl+D when finished. Press Ctrl+C or ESC to cancel. <--{Color.RESET}")
-    print(f"{Color.PROMPT}Paste now: {Color.RESET}", end="", flush=True)
+    print(f"{C_HEADER}Please paste your variables to store in key=value format{C_RESET}")
+    print(f"{C_DIM}--> Press Enter + Ctrl+D when finished. Press Ctrl+C or ESC to cancel. <--{C_RESET}")
+    print(f"{C_PROMPT}Paste now: {C_RESET}", end="", flush=True)
 
     pasted_input = []
     fd = sys.stdin.fileno()
@@ -443,7 +562,7 @@ def capture_masked_paste():
     try:
         old_settings = termios.tcgetattr(fd)
     except termios.error:
-        print(f"\n{Color.ERROR}stdin is not an interactive TTY; epass requires an interactive terminal to safely capture a masked paste.{Color.RESET}")
+        print(f"\n{C_ERROR}stdin is not an interactive TTY; epass requires an interactive terminal to safely capture a masked paste.{C_RESET}")
         sys.exit(1)
 
     cancelled = False
@@ -463,7 +582,7 @@ def capture_masked_paste():
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
 
     if cancelled:
-        print(f"\n{Color.WARNING}Paste window cancelled by user.{Color.RESET}")
+        print(f"\n{C_WARNING}Paste window cancelled by user.{C_RESET}")
         sys.exit(0)
 
     return "".join(pasted_input)
@@ -484,29 +603,32 @@ def detect_provider(var_name):
     return "other"
 
 
-def strip_ansi(text):
-    # BUGFIX: the original character class was malformed —
-    # r'\[@-Z\\-_]' (with a leading \[ ) matches the *literal* sequence
-    # "[@-Z\-_]" character by character instead of defining a character
-    # class, so it could never match a real two-byte escape sequence.
-    # The bracket now correctly opens a character class.
-    ansi_escape = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
-    return ansi_escape.sub('', text)
-
-
 def get_toplevel_credential_types():
+    """
+    Returns the set of top-level folder names currently used in the store,
+    e.g. {"aws", "github"} from entries like "aws/dev", "github/prod-token".
+
+    Previously parsed `gopass ls`'s cosmetic tree-drawing output (├──/└──
+    glyphs) via regex — fragile, since that formatting is meant for human
+    display and isn't a stable interface (glyph set, color codes, and
+    indentation aren't guaranteed across gopass versions/configs). Using
+    `gopass list --flat` (already relied on elsewhere in this script) and
+    splitting each path on its first "/" is both simpler and robust to
+    that kind of cosmetic drift.
+    """
     try:
-        result = subprocess.run(['gopass', 'ls'], capture_output=True, text=True)
-        lines = result.stdout.splitlines()
-        toplevels = []
-        for line in lines:
-            clean_line = strip_ansi(line).strip()
-            match = re.match(r'^[├└]──\s+([a-zA-Z0-9_\-]+)', clean_line)
-            if match:
-                toplevels.append(match.group(1))
-            elif re.match(r'^[a-zA-Z0-9_\-]+$', clean_line):
-                toplevels.append(clean_line)
-        return sorted(list(set(toplevels)))
+        result = subprocess.run(['gopass', 'list', '--flat'], capture_output=True, text=True)
+        if result.returncode != 0:
+            return []
+        toplevels = set()
+        for line in result.stdout.splitlines():
+            path = line.strip()
+            if not path or path.startswith("healthcheck/"):
+                continue
+            top = path.split('/', 1)[0]
+            if top:
+                toplevels.add(top)
+        return sorted(toplevels)
     except Exception:
         return []
 
@@ -528,11 +650,26 @@ def get_all_gopass_entries():
 
 
 def gopass_entry_exists(pass_path):
+    """
+    Returns True if the entry exists, False if it does not, or None if that
+    could not be determined.
+
+    BUGFIX: this used to run `gopass show` and treat a non-zero exit as "entry
+    does not exist". But `gopass show` fails for other reasons too: a wrong
+    passphrase, a cancelled prompt, an agent error. Any of those looked like
+    "no collision", so epass skipped the overwrite warning and the following
+    `gopass insert --force` silently replaced the existing secret. Checking
+    the entry list instead never decrypts anything, so it cannot fail on a
+    passphrase, and as a side effect storing a secret no longer prompts for
+    the passphrase at all (encrypting only needs the public key).
+    """
     try:
-        res = subprocess.run(['gopass', 'show', pass_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return res.returncode == 0
+        res = subprocess.run(['gopass', 'list', '--flat'], capture_output=True, text=True)
     except Exception:
-        return False
+        return None
+    if res.returncode != 0:
+        return None
+    return pass_path in {line.strip() for line in res.stdout.splitlines()}
 
 
 def parse_paste_blob(text_blob):
@@ -579,7 +716,7 @@ def shell_single_quote(value):
 
 
 def display_usage_instructions(entry_path):
-    print(f"\n{Color.HEADER}To inject all these credentials into your shell, run:{Color.RESET}")
+    print(f"\n{C_HEADER}To inject all these credentials into your shell, run:{C_RESET}")
     print(f"----------------------------------------------------------------------")
     print(f"eload {entry_path}")
     print(f"----------------------------------------------------------------------")
@@ -589,23 +726,23 @@ def display_usage_instructions(entry_path):
     # read at shell startup, not retroactively. So if it's installed, the
     # useful tip is "source it now", not the old blanket "run --init" line.
     if os.path.exists(os.path.expanduser("~/.epassrc")):
-        print(f"{Color.DIM}* First time this session? Run 'source ~/.epassrc' to load eload/ezap/elist/eshow/elock.{Color.RESET}\n")
+        print(f"{C_DIM}* First time this session? Run 'source ~/.epassrc' to load eload/ezap/elist/eshow/elock.{C_RESET}\n")
     else:
-        print(f"{Color.DIM}* Shell helpers aren't installed yet — run 'epass --init' to add eload/ezap/elist/eshow/elock.{Color.RESET}\n")
+        print(f"{C_DIM}* Shell helpers aren't installed yet — run 'epass --init' to add eload/ezap/elist/eshow/elock.{C_RESET}\n")
 
 
 def print_custom_help_and_exit(parser):
     parser.print_help()
-    print(f"\n{Color.HEADER}Current Gopass Multi-Line Environment Entries:{Color.RESET}")
+    print(f"\n{C_HEADER}Current Gopass Multi-Line Environment Entries:{C_RESET}")
     print(f"----------------------------------------------------------------------")
 
     entries = get_all_gopass_entries()
     if entries:
         for entry in entries:
-            print(f"{Color.SUCCESS}# Load {entry}:{Color.RESET}")
+            print(f"{C_SUCCESS}# Load {entry}:{C_RESET}")
             print(f"eload {entry}\n")
     else:
-        print(f"  {Color.DIM}(No entries found inside your gopass store){Color.RESET}")
+        print(f"  {C_DIM}(No entries found inside your gopass store){C_RESET}")
     print(f"----------------------------------------------------------------------")
     sys.exit(0)
 
@@ -614,26 +751,26 @@ def store_in_gopass(text_blob):
     variables, skipped = parse_paste_blob(text_blob)
 
     if skipped:
-        print(f"\n{Color.WARNING}Security Warning: Ignored inputs due to invalid formatting:{Color.RESET}")
+        print(f"\n{C_WARNING}Security Warning: Ignored inputs due to invalid formatting:{C_RESET}")
         for invalid_item in skipped:
-            print(f"  {Color.ERROR}!{Color.RESET} {invalid_item[:50]}")
+            print(f"  {C_ERROR}!{C_RESET} {invalid_item[:50]}")
 
     if not variables:
-        print(f"\n{Color.ERROR}No safe variable pairs discovered.{Color.RESET}")
+        print(f"\n{C_ERROR}No safe variable pairs discovered.{C_RESET}")
         return
 
     lowercase_keys = [k for k, _ in variables if k != k.upper()]
     if lowercase_keys:
-        print(f"\n{Color.WARNING}Notice: Lowercase key identifiers detected (e.g. AWS profile format):{Color.RESET}")
+        print(f"\n{C_WARNING}Notice: Lowercase key identifiers detected (e.g. AWS profile format):{C_RESET}")
         for k in lowercase_keys:
-            print(f"  - {Color.PROMPT}{k}{Color.RESET} -> {Color.SUCCESS}{k.upper()}{Color.RESET}")
+            print(f"  - {C_PROMPT}{k}{C_RESET} -> {C_SUCCESS}{k.upper()}{C_RESET}")
 
-        choice = input(f"\n{Color.PROMPT}Convert keys to UPPERCASE for environment exports? [Y/n]: {Color.RESET}").strip().lower()
+        choice = input(f"\n{C_PROMPT}Convert keys to UPPERCASE for environment exports? [Y/n]: {C_RESET}").strip().lower()
         if choice not in ['n', 'no']:
             variables = [(k.upper(), v) for k, v in variables]
-            print(f"{Color.SUCCESS}Converted key identifiers to uppercase.{Color.RESET}")
+            print(f"{C_SUCCESS}Converted key identifiers to uppercase.{C_RESET}")
 
-    print(f"\n{Color.SUCCESS}Parsed {len(variables)} variables successfully.{Color.RESET}")
+    print(f"\n{C_SUCCESS}Parsed {len(variables)} variables successfully.{C_RESET}")
     for k, v in variables:
         # BUGFIX (security): the previous recap printed the first 4 real
         # characters of every secret value in cleartext ("AKIA..."). That
@@ -641,7 +778,7 @@ def store_in_gopass(text_blob):
         # screen recording or session logger — exactly what this tool
         # exists to prevent. The recap now never echoes any part of a
         # secret's actual content.
-        print(f"  - {Color.PROMPT}{k}{Color.RESET} = {Color.DIM}{'•' * 8}{Color.RESET}")
+        print(f"  - {C_PROMPT}{k}{C_RESET} = {C_DIM}{'•' * 8}{C_RESET}")
 
     detected_providers = [detect_provider(k) for k, _ in variables]
     provider_type = detected_providers[0] if "other" not in detected_providers else None
@@ -650,11 +787,11 @@ def store_in_gopass(text_blob):
         while True:
             toplevels = get_toplevel_credential_types()
             if toplevels:
-                print(f"\n{Color.HEADER}Top-level credential folders:{Color.RESET}")
+                print(f"\n{C_HEADER}Top-level credential folders:{C_RESET}")
                 for idx, folder in enumerate(toplevels, 1):
                     print(f"  [{idx}] {folder}")
 
-            selection = input(f"{Color.PROMPT}Select index or type folder name (e.g. aws, github, devops): {Color.RESET}").strip()
+            selection = input(f"{C_PROMPT}Select index or type folder name (e.g. aws, github, devops): {C_RESET}").strip()
             if not selection:
                 provider_type = "other"
                 break
@@ -667,19 +804,26 @@ def store_in_gopass(text_blob):
                 if re.match(r'^[a-z0-9_-]+$', selection.lower()) and not selection[0].isdigit():
                     provider_type = selection.lower()
                     break
-                print(f"{Color.ERROR}Invalid directory name standard.{Color.RESET}\n")
+                print(f"{C_ERROR}Invalid directory name standard.{C_RESET}\n")
 
     while True:
-        env_name = input(f"{Color.PROMPT}Enter environment namespace (e.g., dev, prod, test): {Color.RESET}").strip().lower()
+        env_name = input(f"{C_PROMPT}Enter environment namespace (e.g., dev, prod, test): {C_RESET}").strip().lower()
         if env_name and re.match(r'^[a-z0-9_-]+$', env_name):
             break
-        print(f"{Color.ERROR}Invalid environment name.{Color.RESET}")
+        print(f"{C_ERROR}Invalid environment name.{C_RESET}")
 
     entry_path = f"{provider_type}/{env_name}"
 
-    if gopass_entry_exists(entry_path):
-        print(f"\n{Color.WARNING}Collision Warning! Entry already exists: {entry_path}{Color.RESET}")
-        choice = input(f"{Color.PROMPT}Overwrite existing blob? [1=Overwrite, 2=Re-choose destination, 3=Cancel]: {Color.RESET}").strip()
+    exists = gopass_entry_exists(entry_path)
+    if exists is None:
+        # Could not read the entry list, so a collision cannot be ruled out.
+        # Storing anyway would risk silently overwriting an existing secret.
+        print(f"\n{C_ERROR}Could not check whether {entry_path} already exists. Nothing was stored.{C_RESET}")
+        return
+
+    if exists:
+        print(f"\n{C_WARNING}Collision Warning! Entry already exists: {entry_path}{C_RESET}")
+        choice = input(f"{C_PROMPT}Overwrite existing blob? [1=Overwrite, 2=Re-choose destination, 3=Cancel]: {C_RESET}").strip()
         if choice == '2':
             return store_in_gopass(text_blob)
         if choice != '1':
@@ -693,7 +837,7 @@ def store_in_gopass(text_blob):
     # safely single-quoted.
     multiline_blob = "\n".join([f'export {k}={shell_single_quote(v)}' for k, v in variables]) + "\n"
 
-    print(f"\n{Color.HEADER}Storing multi-line credential blob into gopass ({entry_path})...{Color.RESET}")
+    print(f"\n{C_HEADER}Storing (gopass insert) credential blob in password store ({entry_path})...{C_RESET}")
 
     try:
         subprocess.run(
@@ -701,24 +845,28 @@ def store_in_gopass(text_blob):
             input=multiline_blob, text=True, check=True,
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
         )
-        print(f" {Color.SUCCESS}✓{Color.RESET} Stored blob successfully at: {Color.DIM}{entry_path}{Color.RESET}")
+        print(f" {C_SUCCESS}✓{C_RESET} Stored blob successfully at: {C_DIM}{entry_path}{C_RESET}")
     except subprocess.CalledProcessError as e:
         err_msg = e.stderr.strip() if e.stderr else str(e)
-        print(f" {Color.ERROR}✗{Color.RESET} Failed to store blob at {entry_path}: {err_msg}")
+        print(f" {C_ERROR}✗{C_RESET} Failed to store blob at {entry_path}: {err_msg}")
         return
 
     display_usage_instructions(entry_path)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="epass: Wrapper for gopass storage and secret loading.", add_help=False)
+    parser = argparse.ArgumentParser(description="epass: Multi-line gopass storage for single-prompt eval loading.", add_help=False)
     parser.add_argument("-h", "--help", action="store_true")
-    parser.add_argument("--init", action="store_true", help="Install epass shell helpers into ~/.epassrc. Includes in ~/.bashrc or ~/.zshrc.")
-    parser.add_argument("--reset", action="store_true", help="Wipe gopass stores and remov GPG keys/identity.")
+    parser.add_argument("--init", action="store_true", help="Install epass shell helpers into ~/.epassrc and include in ~/.bashrc or ~/.zshrc.")
+    parser.add_argument("--reset", action="store_true", help="Wipe gopass stores and remove gopass@local GPG key identity.")
     parser.add_argument("--ttl", type=parse_ttl_hours, default=None,
-                         help="Inactivity cache timeout. (default: 1h). Use 's' or 'm' for seconds/minutes: --ttl 45s")
+                         help="Inactivity cache timeout. Bare number = hours (default: 1 on first run; "
+                              "otherwise sticks with whatever was last set). "
+                              "Suffix with 's' or 'm' for seconds/minutes, e.g. --ttl 30m, --ttl 45s")
     parser.add_argument("--max-ttl", type=parse_ttl_hours, default=None,
-                         help="Maximum cache timeout. (default: 4h). Use 's' or 'm' for seconds/minutes: --max-ttl 90m")
+                         help="Maximum cache timeout. Bare number = hours (default: 4 on first run; "
+                              "otherwise sticks with whatever was last set). "
+                              "Suffix with 's' or 'm' for seconds/minutes, e.g. --max-ttl 90m")
     args = parser.parse_args()
 
     if args.help:
@@ -744,5 +892,5 @@ if __name__ == "__main__":
         raw_paste = capture_masked_paste()
         store_in_gopass(raw_paste)
     except KeyboardInterrupt:
-        print(f"\n\n{Color.WARNING}Operation aborted by user.{Color.RESET}")
+        print(f"\n\n{C_WARNING}Operation aborted by user.{C_RESET}")
         sys.exit(0)
