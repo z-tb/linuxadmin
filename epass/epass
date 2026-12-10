@@ -24,16 +24,37 @@
 #   around epass if you like, but not through it.
 # ==============================================================================
 #
+# VERSION HISTORY
+#   1.0.0  First numbered release. Store and config live under ~/.epass (separate
+#          from any existing gopass store); epass PATH stores a config file and
+#          eload restores it with owner/mode; --migrate and a read-only fallback
+#          to the old store; eload with no argument opens an inline picker; the
+#          shell helpers are versioned and flagged when out of date.
+#
 
+import locale
 import re
+import select
 import sys
+import unicodedata
 import termios
 import tty
 import subprocess
 import os
 import shutil
 import argparse
+import atexit
 import getpass
+import grp
+import hashlib
+import pwd
+import stat
+
+# Semantic version (MAJOR.MINOR.PATCH): MAJOR for changes that break existing use
+# (store location or entry format, removed commands), MINOR for new features,
+# PATCH for fixes. Separate from EPASSRC_VERSION below, which is an internal
+# counter for the helper functions written to ~/.epassrc.
+EPASS_VERSION = "1.0.0"
 
 VALID_KEY = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 
@@ -41,6 +62,16 @@ VALID_KEY = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 # Matches the whole line, so a normal KEY=value line is never reinterpreted.
 DOCKER_PAT = re.compile(r'^dckr_pat_[A-Za-z0-9_-]+$')
 DOCKER_PAT_KEY = "DOCKER_TOKEN"
+
+# Stored config files (epass PATH): the decrypted entry's first line is a header
+#   # path:/etc/strata-bot.cfg|root:adm|0640|sha256:<hex>
+# followed by the file's exact contents. The sha256 field is optional on read.
+FILE_HEADER = re.compile(
+    r'^# path:(/[^|\n]+)\|([^:|\n]+):([^|\n]+)\|([0-7]{3,4})(?:\|sha256:([0-9a-f]{64}))?$')
+MAX_FILE_BYTES = 512 * 1024
+
+# Bump when the helper functions written to ~/.epassrc change, so older copies get refreshed.
+EPASSRC_VERSION = 5
 
 
 def parse_ttl_hours(value):
@@ -103,6 +134,8 @@ def install_shell_wrapper(exit_after=True):
 
     function_block = (
         "# === epass shell suite ===\n"
+        f"# epass-rc-version: {EPASSRC_VERSION}\n"
+        f"export EPASS_RC_LOADED={EPASSRC_VERSION}\n"
         "if [ -t 1 ]; then\n"
         "    _EPASS_HEADER=$'\\033[1;35m'\n"
         "    _EPASS_PROMPT=$'\\033[36m'\n"
@@ -114,9 +147,22 @@ def install_shell_wrapper(exit_after=True):
         "else\n"
         '    _EPASS_HEADER=""; _EPASS_PROMPT=""; _EPASS_SUCCESS=""; _EPASS_WARNING=""; _EPASS_ERROR=""; _EPASS_DIM=""; _EPASS_RESET=""\n'
         "fi\n\n"
+        "# Run gopass against epass's own store, never the user's default one.\n"
+        "__epass_gopass() {\n"
+        '    GOPASS_HOMEDIR="$HOME/.epass" PASSWORD_STORE_DIR="$HOME/.epass/store" command gopass "$@"\n'
+        "}\n\n"
+        "# Read-only fallback to a store made by an older epass (default gopass location).\n"
+        "# Enabled by the marker file ~/.epass/legacy; entries in the epass store win.\n"
+        "# Nothing is ever written to or removed from the old store.\n"
+        "__epass_use_old() {\n"
+        '    [ -f "$HOME/.epass/legacy" ] && ! __epass_gopass list --flat 2>/dev/null | grep -Fxq -- "$1"\n'
+        "}\n\n"
+        "__epass_show() {\n"
+        '    if __epass_use_old "$1"; then command gopass show "$1"; else __epass_gopass show "$1"; fi\n'
+        "}\n\n"
         "ehelp() {\n"
         '    echo "${_EPASS_HEADER}epass shell helper commands:${_EPASS_RESET}"\n'
-        '    echo "  ${_EPASS_PROMPT}eload <path>${_EPASS_RESET}   - Inject credentials into shell env"\n'
+        '    echo "  ${_EPASS_PROMPT}eload [path]${_EPASS_RESET}   - Inject credentials into shell env (no path opens a picker)"\n'
         '    echo "  ${_EPASS_PROMPT}ezap <path>${_EPASS_RESET}    - Unset injected environment variables"\n'
         '    echo "  ${_EPASS_PROMPT}elist${_EPASS_RESET}          - List all available secret paths"\n'
         '    echo "  ${_EPASS_PROMPT}eshow <path>${_EPASS_RESET}   - View raw credential exports"\n'
@@ -124,19 +170,24 @@ def install_shell_wrapper(exit_after=True):
         '    echo "  ${_EPASS_PROMPT}ehelp${_EPASS_RESET}          - Display this help menu"\n'
         "}\n\n"
         "eload() {\n"
-        '    if [ -z "$1" ]; then echo "${_EPASS_WARNING}Usage: eload <path> (e.g., eload aws/dev)${_EPASS_RESET}"; return 1; fi\n'
-        '    local __epass_env\n'
-        '    __epass_env=$(gopass show "$1" 2>/dev/null)\n'
+        '    local __epass_path="$1" __epass_env\n'
+        '    if [ -z "$__epass_path" ]; then __epass_path=$(command epass --pick) || return 1; fi\n'
+        '    __epass_env=$(__epass_show "$__epass_path" 2>/dev/null)\n'
         '    if [ $? -ne 0 ] || [ -z "$__epass_env" ]; then\n'
-        '        echo "${_EPASS_ERROR}✗ Failed to load credentials from $1${_EPASS_RESET}"\n'
+        '        echo "${_EPASS_ERROR}✗ Failed to load credentials from $__epass_path${_EPASS_RESET}"\n'
         '        return 1\n'
         '    fi\n'
-        '    eval "$__epass_env" && echo "${_EPASS_SUCCESS}✓ Loaded credentials from $1${_EPASS_RESET}"\n'
+        '    case "$__epass_env" in\n'
+        '        "# path:"*)\n'
+        '            if __epass_use_old "$__epass_path"; then echo "${_EPASS_ERROR}✗ Config files can\'t be restored from the old store; run epass --migrate${_EPASS_RESET}"; return 1; fi\n'
+        '            command epass --restore "$__epass_path"; return $? ;;\n'
+        '    esac\n'
+        '    eval "$__epass_env" && echo "${_EPASS_SUCCESS}✓ Loaded credentials from $__epass_path${_EPASS_RESET}"\n'
         "}\n\n"
         "ezap() {\n"
         '    if [ -z "$1" ]; then echo "${_EPASS_WARNING}Usage: ezap <path> (e.g., ezap aws/dev)${_EPASS_RESET}"; return 1; fi\n'
         '    local keys\n'
-        '    keys=$(gopass show "$1" 2>/dev/null | grep -E \'^export \' | sed -E \'s/export ([A-Za-z0-9_]+)=.*/\\1/\')\n'
+        '    keys=$(__epass_show "$1" 2>/dev/null | grep -E \'^export \' | sed -E \'s/export ([A-Za-z0-9_]+)=.*/\\1/\')\n'
         '    if [ -n "$keys" ]; then\n'
         '        for k in $keys; do unset "$k"; done\n'
         '        echo "${_EPASS_SUCCESS}✓ Unset credentials from $1${_EPASS_RESET}"\n'
@@ -146,11 +197,21 @@ def install_shell_wrapper(exit_after=True):
         "}\n\n"
         "elist() {\n"
         '    echo "${_EPASS_HEADER}Available epass credential paths:${_EPASS_RESET}"\n'
-        '    gopass list --flat 2>/dev/null | grep -v "healthcheck/"\n'
+        '    local __e\n'
+        '    __epass_gopass list --flat 2>/dev/null | grep -v "healthcheck/" | while IFS= read -r __e; do\n'
+        '        if grep -Fxq -- "$__e" "$HOME/.epass/files" 2>/dev/null; then echo "📄 $__e"; else echo "🔑 $__e"; fi\n'
+        '    done\n'
+        '    if [ -f "$HOME/.epass/legacy" ]; then\n'
+        '        local __new\n'
+        '        __new=$(__epass_gopass list --flat 2>/dev/null)\n'
+        '        command gopass list --flat 2>/dev/null | grep -v "healthcheck/" | while IFS= read -r __e; do\n'
+        '            printf "%s\\n" "$__new" | grep -Fxq -- "$__e" || echo "🔑 $__e ${_EPASS_DIM}(old store, read-only)${_EPASS_RESET}"\n'
+        '        done\n'
+        '    fi\n'
         "}\n\n"
         "eshow() {\n"
         '    if [ -z "$1" ]; then echo "${_EPASS_WARNING}Usage: eshow <path> (e.g., eshow aws/dev)${_EPASS_RESET}"; return 1; fi\n'
-        '    gopass show "$1"\n'
+        '    __epass_show "$1"\n'
         "}\n\n"
         "elock() {\n"
         '    gpgconf --reload gpg-agent\n'
@@ -196,7 +257,7 @@ def install_shell_wrapper(exit_after=True):
         print(f"  Run 'source ~/.epassrc' directly or include 'source ~/.epassrc' in your shell environment.")
 
     print(f"\nAvailable commands:")
-    print(f"  {C_HEADER}eload <path>{C_RESET}   - Inject credentials into shell env")
+    print(f"  {C_HEADER}eload [path]{C_RESET}   - Inject credentials into shell env (no path opens a picker)")
     print(f"  {C_HEADER}ezap <path>{C_RESET}    - Unset injected environment variables")
     print(f"  {C_HEADER}elist{C_RESET}          - List all available secret paths")
     print(f"  {C_HEADER}eshow <path>{C_RESET}   - View raw credential exports")
@@ -210,11 +271,10 @@ def reset_epass():
     """Wipes gopass stores and deletes the gopass@local GPG keypair."""
     print(f"\n{C_WARNING}Resetting epass configuration and gopass stores...{C_RESET}")
 
-    paths_to_wipe = [
-        "~/.config/gopass",
-        "~/.local/share/gopass",
-        "~/.password-store"
-    ]
+    # Only epass's own home is removed. The default gopass locations
+    # (~/.password-store, ~/.config/gopass, ~/.local/share/gopass) may hold the
+    # user's own stores and are never touched.
+    paths_to_wipe = [EPASS_HOME]
 
     for path in paths_to_wipe:
         expanded = os.path.expanduser(path)
@@ -235,7 +295,8 @@ def reset_epass():
         pass
 
     print(f"\n{C_SUCCESS}✓ Reset complete. Run 'epass' again to re-initialize setup.{C_RESET}")
-    print(f"{C_DIM}Note: --reset only removes credential material (the store and the GPG key).{C_RESET}")
+    print(f"{C_DIM}Note: --reset only removes credential material (the epass store and the GPG key).{C_RESET}")
+    print(f"{C_DIM}Your default gopass store (~/.password-store) is never touched by epass.{C_RESET}")
     print(f"{C_DIM}It leaves ~/.epassrc and its loader line in .bashrc/.zshrc in place — neither")
     print(f"holds any secret material, and --reset isn't intended as a full uninstaller.{C_RESET}\n")
     sys.exit(0)
@@ -304,8 +365,19 @@ def read_configured_ttl_hours():
 # structured so that work has an obvious seam later, but no new behavior
 # exists yet.
 DEFAULT_GNUPG_HOME = os.path.expanduser("~/.gnupg")
-DEFAULT_GOPASS_CONFIG = os.path.expanduser("~/.config/gopass/config")
-DEFAULT_GOPASS_STORE = os.path.expanduser("~/.local/share/gopass/stores/root")
+
+# epass keeps its own gopass config and store under EPASS_HOME, separate from
+# any gopass setup the user already has (~/.password-store may be an unrelated
+# GPG or age store). Every gopass call, here and in ~/.epassrc, runs with these
+# variables so epass can never read, write or reset the user's own store.
+EPASS_HOME = os.path.expanduser("~/.epass")
+EPASS_STORE = os.path.join(EPASS_HOME, "store")
+EPASS_FILES_INDEX = os.path.join(EPASS_HOME, "files")  # names of stored config files, for elist
+# Remember the caller's own gopass settings so --migrate can still reach a store
+# made by an older epass (which used gopass's default locations).
+_ORIG_GOPASS_ENV = {k: os.environ.get(k) for k in ("GOPASS_HOMEDIR", "PASSWORD_STORE_DIR")}
+os.environ["GOPASS_HOMEDIR"] = EPASS_HOME
+os.environ["PASSWORD_STORE_DIR"] = EPASS_STORE
 
 
 def configure_gpg_agent(ttl_hours=1, max_ttl_hours=4, gnupg_home=None):
@@ -460,6 +532,37 @@ def disable_gopass_autosync():
         pass
 
 
+def _store_dir_is_isolated():
+    """
+    Safety check: confirms gopass resolves its root store under EPASS_HOME.
+    If it points anywhere else (e.g. the GOPASS_HOMEDIR/PASSWORD_STORE_DIR
+    overrides aren't honored by this gopass version), epass must not probe,
+    initialize or write to it, since that would be the user's own store.
+    Returns (ok, path).
+    """
+    try:
+        res = subprocess.run(['gopass', 'config'], capture_output=True, text=True)
+    except FileNotFoundError:
+        return True, ""
+    for line in res.stdout.splitlines():
+        if line.strip().startswith('mounts.path'):
+            path = line.split('=', 1)[1].strip() if '=' in line else ""
+            # gopass abbreviates paths relative to its own homedir ("~"), which
+            # is EPASS_HOME here, so "~/store" means EPASS_HOME/store.
+            if path == "~" or path.startswith("~/"):
+                path = os.path.join(EPASS_HOME, path[2:])
+            if path and not os.path.realpath(path).startswith(os.path.realpath(EPASS_HOME) + os.sep):
+                return False, path
+    return True, ""
+
+
+def _epass_store_exists():
+    for _root, _dirs, files in os.walk(EPASS_HOME):
+        if '.gpg-id' in files:
+            return True
+    return False
+
+
 def _verify_store_writable(test_path="healthcheck/probe"):
     """
     Confirms the store is initialized and usable by inserting and then
@@ -480,12 +583,13 @@ def _verify_store_writable(test_path="healthcheck/probe"):
             input="probe_status_ok\n", text=True, capture_output=True, check=True
         )
         subprocess.run(['gopass', 'rm', '--force', test_path], capture_output=True, check=True)
-        return True
-    except subprocess.CalledProcessError:
-        return False
+        return True, ""
+    except subprocess.CalledProcessError as e:
+        err = e.stderr if isinstance(e.stderr, str) else (e.stderr or b"").decode(errors="replace")
+        return False, err.strip()
 
 
-def setup_gopass(ttl_hours=1, max_ttl_hours=4):
+def setup_gopass(ttl_hours=1, max_ttl_hours=4, migrating=False):
     """Verifies gopass capability and initializes store with GPG backend if needed.
 
     TODO(mounted-store): this only knows how to verify-or-freshly-initialize
@@ -496,8 +600,13 @@ def setup_gopass(ttl_hours=1, max_ttl_hours=4):
     """
     print(f"{C_HEADER}Verifying gopass capability and GPG store status...{C_RESET}")
 
-    config_file = DEFAULT_GOPASS_CONFIG
-    default_store_path = DEFAULT_GOPASS_STORE
+    default_store_path = EPASS_STORE
+
+    ok, other = _store_dir_is_isolated()
+    if not ok:
+        print(f"\n{C_ERROR}Refusing to continue: gopass resolves its store to {other}, outside {EPASS_HOME}.{C_RESET}")
+        print(f"{C_DIM}epass would be working on a store it doesn't own, so it stopped without changing anything.{C_RESET}")
+        sys.exit(1)
 
     try:
         subprocess.run(['gopass', 'version'], capture_output=True, check=True)
@@ -505,9 +614,22 @@ def setup_gopass(ttl_hours=1, max_ttl_hours=4):
         print(f"{C_ERROR}Critical: 'gopass' binary is not installed or accessible in PATH.{C_RESET}")
         sys.exit(1)
 
+    run_migration = False
     is_fully_functional = False
-    if os.path.exists(config_file) and os.path.exists(default_store_path):
-        is_fully_functional = _verify_store_writable()
+    if _epass_store_exists():
+        is_fully_functional, probe_err = _verify_store_writable()
+        if not is_fully_functional:
+            # The store exists but is unusable (typically its GPG recipient key is
+            # missing from this keyring, or gpg-agent/pinentry failed). Running
+            # 'gopass init' over it can't fix that and only errors with "Store is
+            # already initialized", so report the real cause and stop.
+            print(f"\n{C_ERROR}A gopass store exists at {default_store_path} but is not usable.{C_RESET}")
+            if probe_err:
+                print(f"{C_DIM}{probe_err}{C_RESET}")
+            print(f"{C_WARNING}Likely cause: the gopass@local GPG key is missing from this keyring "
+                  f"(e.g. a new container reusing an old store).{C_RESET}")
+            print(f"{C_DIM}Run 'epass --reset' to discard the old store and start fresh.{C_RESET}")
+            sys.exit(1)
 
     if is_fully_functional:
         apply_ttl(ttl_hours=ttl_hours, max_ttl_hours=max_ttl_hours)
@@ -515,10 +637,26 @@ def setup_gopass(ttl_hours=1, max_ttl_hours=4):
         print(f"{C_SUCCESS}Gopass store verified, active, and fully writeable.{C_RESET}\n")
     else:
         print(f"\n{C_WARNING}Gopass store is uninitialized or inaccessible.{C_RESET}")
-        confirm = input(f"{C_PROMPT}Initialize a new gopass store with GPG encryption? [y/N]: {C_RESET}").strip().lower()
-        if confirm != 'y':
+        legacy_present = _legacy_store_present()
+        if migrating:
+            # Already running --migrate: the new store has to exist before anything
+            # can be copied into it, so just ask to create it and carry on.
+            confirm = input(f"{C_PROMPT}Initialize a new gopass store to migrate into? [y/N]: {C_RESET}").strip().lower()
+            if confirm == 'y':
+                confirm = 'm'
+        elif legacy_present:
+            print(f"{C_DIM}Your epass store appears to be from an older version.{C_RESET}")
+            print(f"{C_DIM}Run '{C_PROMPT}epass --migrate{C_DIM}' to migrate to a new store or select '{C_PROMPT}m{C_DIM}' below.{C_RESET}")
+            confirm = input(f"{C_PROMPT}Initialize a new gopass store with GPG encryption? [y/N/m]: {C_RESET}").strip().lower()
+        else:
+            confirm = input(f"{C_PROMPT}Initialize a new gopass store with GPG encryption? [y/N]: {C_RESET}").strip().lower()
+        if confirm == 'm' and not legacy_present:
+            print(f"{C_WARNING}No old store found to migrate from; initializing a new one only.{C_RESET}")
+            confirm = 'y'
+        if confirm not in ('y', 'm'):
             print(f"{C_ERROR}Aborting setup.{C_RESET}")
             sys.exit(1)
+        run_migration = (confirm == 'm')
 
         apply_ttl(ttl_hours=ttl_hours, max_ttl_hours=max_ttl_hours)
         ensure_gpg_identity()
@@ -533,11 +671,22 @@ def setup_gopass(ttl_hours=1, max_ttl_hours=4):
             # the store is throwaway and container-local, nothing to push to, and
             # git history would otherwise retain old ciphertext after rotation.
             subprocess.run(['gopass', 'init', '--storage=fs', 'gopass@local'], check=True)
+            ok, other = _store_dir_is_isolated()
+            if not ok:
+                print(f"\n{C_ERROR}gopass created its store at {other}, outside {EPASS_HOME}. Stopping.{C_RESET}")
+                sys.exit(1)
             disable_gopass_autosync()
             print(f"\n{C_SUCCESS}Gopass vault setup successfully initialized.{C_RESET}\n")
         except subprocess.CalledProcessError:
             print(f"\n{C_ERROR}Initialization workflow failed.{C_RESET}")
             sys.exit(1)
+
+        if legacy_present and not run_migration and not os.path.exists(EPASS_LEGACY_MARKER):
+            keep = input(f"{C_PROMPT}Keep the old store readable (read-only) from eload/elist/eshow until you migrate? [Y/n]: {C_RESET}").strip().lower()
+            if keep not in ('n', 'no'):
+                with open(EPASS_LEGACY_MARKER, "w") as f:
+                    f.write("")
+                print(f"{C_DIM}Old store stays read-only. Delete ~/.epass/legacy to turn this off.{C_RESET}")
 
         # First time this vault has been set up in this environment — this is the
         # natural moment to offer the eload/ezap/elist/eshow/elock shell helpers too,
@@ -551,6 +700,344 @@ def setup_gopass(ttl_hours=1, max_ttl_hours=4):
             ).strip().lower()
             if install_choice not in ('n', 'no'):
                 install_shell_wrapper(exit_after=False)
+
+    return run_migration
+
+
+# ---------------------------------------------------------------------------
+# Reusable inline picker
+# ---------------------------------------------------------------------------
+# A small popup list drawn just below the cursor, on /dev/tty, without clearing
+# the screen. The chosen value is returned to the caller and stdout is never
+# touched, so it also works inside $(...). Nothing in this block knows about
+# gopass: give Picker any list of (value, label) pairs. eload uses it today;
+# elist and ezap can reuse it later.
+#
+# Appearance is configurable. Settings are read from ~/.epass/picker.conf
+# (key=value lines), then from environment variables, which win:
+#   theme   EPASS_PICKER_THEME    dark | light | solarized | mono
+#   border  EPASS_PICKER_BORDER   single | ascii
+#   colors  EPASS_PICKER_COLORS   comma list of element=SGR, e.g. "border=34,sel=7"
+#                                 elements: border title item sel hint match
+# NO_COLOR forces the mono theme. Only the 16 basic ANSI colors are used, so a
+# themed terminal (Solarized and so on) maps them to its own palette, and the
+# selected row is reverse video, which reads well on any background.
+# The box characters are written as \u escapes (single-line box drawing set).
+
+PICKER_THEMES = {
+    "dark":      {"border": "36", "title": "1;35", "item": "0", "sel": "7", "hint": "2", "match": "1;33"},
+    "light":     {"border": "34", "title": "1;35", "item": "0", "sel": "7", "hint": "2", "match": "1;31"},
+    # No bold-with-color here: many Solarized terminals render that as the
+    # bright variants, which are the background tones in that palette.
+    "solarized": {"border": "36", "title": "35",   "item": "0", "sel": "7", "hint": "2", "match": "33"},
+    "mono":      {"border": "0",  "title": "1",    "item": "0", "sel": "7", "hint": "2", "match": "1;4"},
+}
+# top-left, horizontal, top-right, vertical, bottom-left, bottom-right
+PICKER_BORDERS = {
+    "single": "┌─┐│└┘",
+    "ascii":  "+-+|++",
+}
+
+
+def _char_width(ch):
+    if unicodedata.category(ch) in ('Mn', 'Me', 'Cf'):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
+
+
+def _text_width(text):
+    return sum(_char_width(ch) for ch in text)
+
+
+def _clip(text, width, ellipsis="…"):
+    """Shortens text to at most `width` terminal columns."""
+    if _text_width(text) <= width:
+        return text
+    out, used = "", 0
+    for ch in text:
+        cw = _char_width(ch)
+        if used + cw > width - 1:
+            break
+        out += ch
+        used += cw
+    return out + ellipsis
+
+
+def _picker_settings():
+    """Returns (colors, box characters, is_ascii)."""
+    conf = {}
+    try:
+        with open(os.path.join(EPASS_HOME, "picker.conf")) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith('#') and '=' in line:
+                    k, v = line.split('=', 1)
+                    conf[k.strip().lower()] = v.strip()
+    except OSError:
+        pass
+    for k in ("theme", "border", "colors"):
+        v = os.environ.get("EPASS_PICKER_" + k.upper())
+        if v:
+            conf[k] = v
+
+    theme = conf.get("theme", "dark").lower()
+    if theme not in PICKER_THEMES:
+        theme = "dark"
+    if os.environ.get("NO_COLOR"):
+        theme = "mono"
+    colors = dict(PICKER_THEMES[theme])
+    for pair in conf.get("colors", "").split(','):
+        if '=' in pair:
+            name, code = (x.strip() for x in pair.split('=', 1))
+            if name in colors and re.fullmatch(r'[0-9;]*', code):
+                colors[name] = code
+
+    border = conf.get("border", "").lower()
+    if border not in PICKER_BORDERS:
+        utf8 = "utf" in (locale.getpreferredencoding(False) or "").lower()
+        border = "single" if utf8 else "ascii"
+    return colors, PICKER_BORDERS[border], border == "ascii"
+
+
+class Picker:
+    """
+    Inline popup list. items: strings or (value, label) pairs. run() returns the
+    chosen value, or None if cancelled (or if there is no terminal).
+    Keys: Up/Down or Ctrl-P/Ctrl-N move, PgUp/PgDn/Home/End jump, type to filter
+    (space-separated terms must all match), Backspace/Ctrl-U edit the filter,
+    Enter selects, Esc/Ctrl-C cancels.
+    """
+
+    def __init__(self, items, title="Select", max_rows=10):
+        self.items = []
+        for it in items:
+            if isinstance(it, str):
+                self.items.append((it, it))
+            else:
+                self.items.append((it[0], it[1] if len(it) > 1 else it[0]))
+        self.title = title
+        self.max_rows = max_rows
+        self.colors, self.box, self.ascii = _picker_settings()
+
+    def _c(self, element, text):
+        code = self.colors.get(element, "0")
+        return text if code in ("", "0") else f"\033[{code}m{text}\033[0m"
+
+    def _filtered(self, query):
+        terms = query.lower().split()
+        return [(v, l) for v, l in self.items if all(t in l.lower() for t in terms)]
+
+    def _row(self, label, query, width, selected):
+        ell = "~" if self.ascii else "…"
+        text = _clip(label, width, ell)
+        pad = " " * (width - _text_width(text))
+        if selected:
+            return self._c("sel", text + pad)
+        low = text.lower()
+        if not query.split() or len(low) != len(text):
+            return self._c("item", text) + pad
+        mask = [False] * len(text)
+        for term in query.lower().split():
+            i = low.find(term)
+            if i >= 0:
+                for j in range(i, i + len(term)):
+                    mask[j] = True
+        out, run, flag = "", "", False
+        for ch, m in zip(text, mask):
+            if m != flag and run:
+                out += self._c("match" if flag else "item", run)
+                run = ""
+            flag = m
+            run += ch
+        out += self._c("match" if flag else "item", run)
+        return out + pad
+
+    @staticmethod
+    def _read_key(fd):
+        b = os.read(fd, 1)
+        if not b:
+            return ("CANCEL", "")
+        if b == b"\x1b":
+            if not select.select([fd], [], [], 0.05)[0]:
+                return ("CANCEL", "")
+            seq = os.read(fd, 8).decode('ascii', 'ignore')
+            names = {"[A": "UP", "OA": "UP", "[B": "DOWN", "OB": "DOWN",
+                     "[5~": "PGUP", "[6~": "PGDN",
+                     "[H": "HOME", "OH": "HOME", "[1~": "HOME", "[7~": "HOME",
+                     "[F": "END", "OF": "END", "[4~": "END", "[8~": "END"}
+            return (names.get(seq, "IGNORE"), "")
+        if b in (b"\r", b"\n"):
+            return ("ENTER", "")
+        if b in (b"\x03", b"\x04"):
+            return ("CANCEL", "")
+        if b in (b"\x7f", b"\x08"):
+            return ("BACKSPACE", "")
+        if b == b"\x15":
+            return ("CLEAR", "")
+        if b == b"\x0e":
+            return ("DOWN", "")
+        if b == b"\x10":
+            return ("UP", "")
+        if b[0] < 0x20:
+            return ("IGNORE", "")
+        extra = 3 if b[0] >= 0xf0 else 2 if b[0] >= 0xe0 else 1 if b[0] >= 0xc0 else 0
+        while extra:
+            more = os.read(fd, extra)
+            if not more:
+                break
+            b += more
+            extra -= len(more)
+        return ("CHAR", b.decode('utf-8', 'ignore'))
+
+    def run(self):
+        try:
+            fd = os.open("/dev/tty", os.O_RDWR)
+        except OSError:
+            return None
+        try:
+            old_attrs = termios.tcgetattr(fd)
+            try:
+                cols, rows = os.get_terminal_size(fd)
+            except OSError:
+                cols, rows = 80, 24
+        except termios.error:
+            os.close(fd)
+            return None
+
+        tl, hz, tr, v, bl, br = self.box
+        arrows = "Up/Dn" if self.ascii else "↑↓"
+        hint = f"{arrows} move  Enter select  Esc cancel" if cols >= 54 else f"{arrows}  Enter  Esc"
+        title = _clip(self.title, max(4, cols - 8))
+        longest = max((_text_width(l) for _, l in self.items), default=0)
+        inner = max(longest, _text_width(title) + 2, _text_width(hint) + 8)
+        inner = max(10, min(inner, cols - 4))
+        vis = max(1, min(self.max_rows, rows - 6, len(self.items)))
+        height = vis + 4  # top border, filter line, rows, hint line, bottom border
+
+        def emit(s):
+            os.write(fd, s.encode())
+
+        def frame(content):
+            return self._c("border", v) + " " + content + " " + self._c("border", v)
+
+        query, cur, top = "", 0, 0
+        started = False
+        result = None
+        try:
+            tty.setcbreak(fd)
+            emit("\033[?25l" + "\n" * (height - 1) + f"\033[{height - 1}A")
+            started = True
+            while True:
+                flt = self._filtered(query)
+                cur = max(0, min(cur, len(flt) - 1)) if flt else 0
+                if cur < top:
+                    top = cur
+                if cur >= top + vis:
+                    top = cur - vis + 1
+                top = max(0, min(top, max(0, len(flt) - vis)))
+
+                lines = []
+                filler = max(0, inner + 1 - (_text_width(title) + 2))
+                lines.append(self._c("border", tl + hz) + self._c("title", f" {title} ")
+                             + self._c("border", hz * filler + tr))
+                shown = query
+                while _text_width(shown) > inner - 3:
+                    shown = shown[1:]
+                prompt = "> " + shown
+                lines.append(frame(self._c("item", prompt) + "\033[7m \033[0m"
+                                   + " " * max(0, inner - _text_width(prompt) - 1)))
+                for i in range(vis):
+                    k = top + i
+                    if k < len(flt):
+                        lines.append(frame(self._row(flt[k][1], query, inner, k == cur)))
+                    else:
+                        lines.append(frame(" " * inner))
+                count = f"{cur + 1 if flt else 0}/{len(flt)}"
+                gap = max(1, inner - _text_width(hint) - len(count))
+                lines.append(frame(self._c("hint", _clip(hint + " " * gap + count, inner))
+                                   + " " * max(0, inner - _text_width(hint) - gap - len(count))))
+                lines.append(self._c("border", bl + hz * (inner + 2) + br))
+                emit("\r" + "\r\n".join(line + "\033[K" for line in lines) + f"\033[{height - 1}A\r")
+
+                key, ch = self._read_key(fd)
+                if key == "CANCEL":
+                    break
+                if key == "ENTER":
+                    if flt:
+                        result = flt[cur][0]
+                        break
+                elif key == "UP":
+                    cur -= 1
+                elif key == "DOWN":
+                    cur += 1
+                elif key == "PGUP":
+                    cur -= vis
+                elif key == "PGDN":
+                    cur += vis
+                elif key == "HOME":
+                    cur = 0
+                elif key == "END":
+                    cur = len(flt) - 1
+                elif key == "BACKSPACE":
+                    query = query[:-1]
+                    cur = top = 0
+                elif key == "CLEAR":
+                    query = ""
+                    cur = top = 0
+                elif key == "CHAR":
+                    query += ch
+                    cur = top = 0
+        except KeyboardInterrupt:
+            result = None
+        finally:
+            try:
+                if started:
+                    wipe = "".join("\033[2K" + ("\033[1B" if i < height - 1 else "") for i in range(height))
+                    emit(wipe + f"\033[{height - 1}A\r")
+                emit("\033[?25h")
+            except OSError:
+                pass
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+            os.close(fd)
+        return result
+
+
+def _entry_items():
+    """(name, labelled name) for every stored entry; never decrypts anything. None if the store is not isolated."""
+    ok, other = _store_dir_is_isolated()
+    if not ok:
+        print(f"Refusing: gopass resolves its store to {other}, outside {EPASS_HOME}.", file=sys.stderr)
+        return None
+
+    def names(env=None):
+        res = subprocess.run(['gopass', 'list', '--flat'], capture_output=True, text=True, env=env)
+        if res.returncode != 0:
+            return []
+        return [l.strip() for l in res.stdout.splitlines()
+                if l.strip() and not l.strip().startswith("healthcheck/")]
+
+    current = names()
+    files = _index_read()
+    items = [(e, ("\U0001F4C4 " if e in files else "\U0001F511 ") + e) for e in current]
+    if os.path.exists(EPASS_LEGACY_MARKER):
+        items += [(e, "\U0001F511 " + e + " (old store)") for e in names(_legacy_env()) if e not in current]
+    if not items:
+        print("No stored entries found.", file=sys.stderr)
+        return None
+    items.sort(key=lambda it: it[0])
+    return items
+
+
+def pick_entry_cli(title="epass: load"):
+    """epass --pick: choose a stored entry in the popup and print its name."""
+    items = _entry_items()
+    if not items:
+        return 1
+    choice = Picker(items, title=title).run()
+    if choice is None:
+        return 1
+    print(choice)
+    return 0
 
 
 def capture_masked_paste():
@@ -747,12 +1234,18 @@ def display_usage_instructions(entry_path):
     # read at shell startup, not retroactively. So if it's installed, the
     # useful tip is "source it now", not the old blanket "run --init" line.
     if os.path.exists(os.path.expanduser("~/.epassrc")):
-        print(f"{C_DIM}* First time this session? Run 'source ~/.epassrc' to load eload/ezap/elist/eshow/elock.{C_RESET}\n")
+        # Skip the tip when this shell already has the current helpers loaded.
+        if shell_helpers_in_sync() is not True:
+            global _RELOAD_TIP_SHOWN
+            _RELOAD_TIP_SHOWN = True
+            print(f"{C_DIM}* Shell helpers missing or out of date? Run '{C_SUCCESS}source ~/.epassrc{C_DIM}' to load "
+                  f"{C_PROMPT}eload{C_DIM}/{C_PROMPT}ezap{C_DIM}/{C_PROMPT}elist{C_DIM}/{C_PROMPT}eshow{C_DIM}/{C_PROMPT}elock{C_DIM}.{C_RESET}\n")
     else:
         print(f"{C_DIM}* Shell helpers aren't installed yet — run 'epass --init' to add eload/ezap/elist/eshow/elock.{C_RESET}\n")
 
 
 def print_custom_help_and_exit(parser):
+    print(f"{C_DIM}epass {EPASS_VERSION}{C_RESET}\n")
     parser.print_help()
     print(f"\n{C_HEADER}Current Gopass Multi-Line Environment Entries:{C_RESET}")
     print(f"----------------------------------------------------------------------")
@@ -766,6 +1259,368 @@ def print_custom_help_and_exit(parser):
         print(f"  {C_DIM}(No entries found inside your gopass store){C_RESET}")
     print(f"----------------------------------------------------------------------")
     sys.exit(0)
+
+
+def _index_read():
+    try:
+        with open(EPASS_FILES_INDEX) as f:
+            return {line.strip() for line in f if line.strip()}
+    except OSError:
+        return set()
+
+
+def _index_add(entry_path):
+    """Records entry_path as a stored config file so elist can mark it. Names only, no content."""
+    if entry_path in _index_read():
+        return
+    os.makedirs(EPASS_HOME, mode=0o700, exist_ok=True)
+    fd = os.open(EPASS_FILES_INDEX, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a") as f:
+        f.write(entry_path + "\n")
+
+
+def _require_tty():
+    # epass is interactive-only by design (see header comment).
+    if not sys.stdin.isatty():
+        print(f"{C_ERROR}This operation needs an interactive terminal.{C_RESET}")
+        sys.exit(1)
+
+
+def prompt_file_entry_path():
+    """Asks for folder/name for a stored config file (same folder choices as the paste flow)."""
+    while True:
+        toplevels = get_toplevel_credential_types()
+        if toplevels:
+            print(f"\n{C_HEADER}Top-level credential folders:{C_RESET}")
+            for idx, folder in enumerate(toplevels, 1):
+                print(f"  [{idx}] {folder}")
+        selection = input(f"{C_PROMPT}Select index or type folder name (e.g. strata): {C_RESET}").strip().lower()
+        try:
+            idx_val = int(selection)
+            if toplevels and 1 <= idx_val <= len(toplevels):
+                folder = toplevels[idx_val - 1]
+                break
+        except ValueError:
+            if re.match(r'^[a-z0-9_-]+$', selection) and not selection[0].isdigit():
+                folder = selection
+                break
+        print(f"{C_ERROR}Invalid directory name standard.{C_RESET}")
+    while True:
+        name = input(f"{C_PROMPT}Enter entry name (e.g., bot-config): {C_RESET}").strip().lower()
+        if re.match(r'^[a-z0-9_-]+$', name):
+            return f"{folder}/{name}"
+        print(f"{C_ERROR}Invalid entry name.{C_RESET}")
+
+
+def store_file_in_gopass(file_path):
+    """epass PATH: encrypts a config file verbatim, with a header recording where/how to restore it."""
+    _require_tty()
+    path = os.path.realpath(file_path)
+    if '|' in path or '\n' in path:
+        print(f"{C_ERROR}Path contains a character that can't be stored ('|' or newline).{C_RESET}")
+        return
+    try:
+        st = os.stat(path)
+    except OSError as e:
+        print(f"{C_ERROR}Cannot stat {path}: {e.strerror}{C_RESET}")
+        return
+    if not stat.S_ISREG(st.st_mode):
+        print(f"{C_ERROR}{path} is not a regular file.{C_RESET}")
+        return
+    if st.st_size > MAX_FILE_BYTES:
+        print(f"{C_ERROR}{path} is larger than {MAX_FILE_BYTES // 1024} KiB; refusing.{C_RESET}")
+        return
+
+    try:
+        with open(path, 'rb') as f:
+            data = f.read()
+    except PermissionError:
+        print(f"{C_DIM}{path} isn't readable by you; reading it with sudo...{C_RESET}")
+        res = subprocess.run(['sudo', 'cat', '--', path], capture_output=True)
+        if res.returncode != 0:
+            print(f"{C_ERROR}Could not read {path}.{C_RESET}")
+            return
+        data = res.stdout
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        text = None
+    if text is None or '\0' in text:
+        print(f"{C_ERROR}{path} isn't a UTF-8 text file; only text config files are supported.{C_RESET}")
+        return
+
+    try:
+        owner = pwd.getpwuid(st.st_uid).pw_name
+    except KeyError:
+        owner = str(st.st_uid)
+    try:
+        group = grp.getgrgid(st.st_gid).gr_name
+    except KeyError:
+        group = str(st.st_gid)
+    mode = f"{stat.S_IMODE(st.st_mode):04o}"
+    header = f"# path:{path}|{owner}:{group}|{mode}|sha256:{hashlib.sha256(data).hexdigest()}"
+
+    # Contents are never echoed: config files often hold secrets.
+    print(f"\n{C_SUCCESS}Read {path}{C_RESET} {C_DIM}({owner}:{group} {mode}, {len(data)} bytes){C_RESET}")
+
+    while True:
+        entry_path = prompt_file_entry_path()
+        exists = gopass_entry_exists(entry_path)
+        if exists is None:
+            print(f"\n{C_ERROR}Could not check whether {entry_path} already exists. Nothing was stored.{C_RESET}")
+            return
+        if not exists:
+            break
+        print(f"\n{C_WARNING}Collision Warning! Entry already exists: {entry_path}{C_RESET}")
+        choice = input(f"{C_PROMPT}Overwrite existing entry? [1=Overwrite, 2=Re-choose destination, 3=Cancel]: {C_RESET}").strip()
+        if choice == '1':
+            break
+        if choice != '2':
+            return
+
+    print(f"\n{C_HEADER}Storing (gopass insert) config file in password store ({entry_path})...{C_RESET}")
+    try:
+        subprocess.run(
+            ['gopass', 'insert', '--multiline', '--force', entry_path],
+            input=header + "\n" + text, text=True, check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+        )
+    except subprocess.CalledProcessError as e:
+        err_msg = e.stderr.strip() if e.stderr else str(e)
+        print(f" {C_ERROR}✗{C_RESET} Failed to store {entry_path}: {err_msg}")
+        return
+    _index_add(entry_path)
+    print(f" {C_SUCCESS}✓{C_RESET} Stored config file at: {C_DIM}{entry_path}{C_RESET}")
+    print(f"{C_DIM}* Restore it later with '{C_PROMPT}eload {entry_path}{C_DIM}'.{C_RESET}\n")
+
+
+def restore_file_from_gopass(entry_path):
+    """epass --restore (run by eload): decrypts a stored config file and writes it back after confirmation."""
+    _require_tty()
+    ok, other = _store_dir_is_isolated()
+    if not ok:
+        print(f"{C_ERROR}Refusing: gopass resolves its store to {other}, outside {EPASS_HOME}.{C_RESET}")
+        sys.exit(1)
+
+    res = subprocess.run(['gopass', 'show', entry_path], capture_output=True)
+    if res.returncode != 0:
+        print(f"{C_ERROR}✗ Failed to load {entry_path}{C_RESET}")
+        sys.exit(1)
+    try:
+        text = res.stdout.decode('utf-8')
+    except UnicodeDecodeError:
+        print(f"{C_ERROR}✗ {entry_path} is not valid UTF-8 text.{C_RESET}")
+        sys.exit(1)
+
+    first, _, body = text.partition('\n')
+    m = FILE_HEADER.match(first)
+    if not m:
+        print(f"{C_ERROR}✗ {entry_path} has no valid config-file header.{C_RESET}")
+        sys.exit(1)
+    dest, owner, group, mode, sha = m.groups()
+    if os.path.normpath(dest) != dest:
+        print(f"{C_ERROR}✗ Header path {dest} is not normalized; refusing.{C_RESET}")
+        sys.exit(1)
+    try:
+        pwd.getpwnam(owner)
+        grp.getgrnam(group)
+    except KeyError:
+        print(f"{C_ERROR}✗ Owner/group {owner}:{group} doesn't exist on this system.{C_RESET}")
+        sys.exit(1)
+    if os.path.islink(dest):
+        print(f"{C_ERROR}✗ {dest} is a symlink; refusing to write through it.{C_RESET}")
+        sys.exit(1)
+    parent = os.path.dirname(dest)
+    if not os.path.isdir(parent):
+        print(f"{C_ERROR}✗ Directory {parent} doesn't exist.{C_RESET}")
+        sys.exit(1)
+
+    # gopass may add or drop a trailing newline; the stored sha256 picks the
+    # variant that matches the original file byte for byte.
+    candidates = [body, body + "\n"] + ([body[:-1]] if body.endswith("\n") else [])
+    data = candidates[0].encode()
+    if sha:
+        for c in candidates:
+            if hashlib.sha256(c.encode()).hexdigest() == sha:
+                data = c.encode()
+                break
+        else:
+            print(f"{C_WARNING}Warning: contents don't match the checksum recorded when stored.{C_RESET}")
+
+    if os.path.exists(dest):
+        print(f"{C_WARNING}{dest} already exists and will be replaced.{C_RESET}")
+    answer = input(f"{C_PROMPT}Restore {dest} ({owner}:{group} {mode}) ? [y/N]: {C_RESET}").strip().lower()
+    if answer not in ('y', 'yes'):
+        print(f"{C_DIM}Skipped.{C_RESET}")
+        sys.exit(0)
+
+    cur_user = pwd.getpwuid(os.geteuid()).pw_name
+    gid = grp.getgrnam(group).gr_gid
+    can_self = (owner == cur_user and (gid == os.getegid() or gid in os.getgroups())
+                and os.access(parent, os.W_OK) and (not os.path.exists(dest) or os.access(dest, os.W_OK)))
+    pre = [] if (os.geteuid() == 0 or can_self) else ['sudo']
+
+    # Create a new file with the right owner/mode first, fill it, then rename it
+    # over the target: no wrong-permission window, no plaintext temp file in a
+    # shared location, and the old file survives if anything fails.
+    tmp = dest + ".epass-new"
+    try:
+        subprocess.run(pre + ['install', '-o', owner, '-g', group, '-m', mode, '/dev/null', tmp], check=True)
+        subprocess.run(pre + ['tee', tmp], input=data, stdout=subprocess.DEVNULL, check=True)
+        subprocess.run(pre + ['mv', '-f', '--', tmp, dest], check=True)
+    except subprocess.CalledProcessError:
+        subprocess.run(pre + ['rm', '-f', '--', tmp], capture_output=True)
+        print(f"{C_ERROR}✗ Failed to restore {dest}; the original was left in place.{C_RESET}")
+        sys.exit(1)
+    print(f"{C_SUCCESS}✓ Restored {dest} ({owner}:{group} {mode}){C_RESET}")
+    sys.exit(0)
+
+
+EPASS_LEGACY_MARKER = os.path.join(EPASS_HOME, "legacy")
+
+
+def _legacy_env():
+    """Environment for reaching a store made by an older epass: the caller's own gopass settings."""
+    env = os.environ.copy()
+    for k, v in _ORIG_GOPASS_ENV.items():
+        if v is None:
+            env.pop(k, None)
+        else:
+            env[k] = v
+    return env
+
+
+def _legacy_store_present():
+    try:
+        res = subprocess.run(['gopass', 'list', '--flat'], env=_legacy_env(), capture_output=True, text=True)
+    except FileNotFoundError:
+        return False
+    return res.returncode == 0 and bool(res.stdout.strip())
+
+
+_RELOAD_TIP_SHOWN = False
+
+
+def shell_helpers_in_sync():
+    """
+    True if this shell loaded the same helper version that is now in ~/.epassrc,
+    False if it didn't (never loaded, or loaded before the file was updated),
+    None if there is nothing to compare (no epass-written ~/.epassrc).
+    The helpers export EPASS_RC_LOADED=<version>, which epass inherits.
+    """
+    try:
+        with open(os.path.expanduser("~/.epassrc")) as f:
+            content = f.read()
+    except OSError:
+        return None
+    m = re.search(r'^# epass-rc-version: (\d+)$', content, re.M)
+    if not m:
+        return None
+    return os.environ.get("EPASS_RC_LOADED") == m.group(1)
+
+
+def notify_if_shell_helpers_out_of_sync():
+    """Runs at exit: a child process can't reload the parent shell, but it can say so."""
+    if _RELOAD_TIP_SHOWN or shell_helpers_in_sync() is not False:
+        return
+    print(f"{C_WARNING}Your shell helpers are missing or out of date in this shell. "
+          f"Run '{C_SUCCESS}source ~/.epassrc{C_WARNING}' to reload them.{C_RESET}\n")
+
+
+def refresh_stale_shell_helpers():
+    """
+    An ~/.epassrc written by an older epass still calls plain gopass (the old
+    default store, not ~/.epass) and lacks config-file support. Offer to rewrite
+    it. Only touches a file epass itself wrote.
+    """
+    rc = os.path.expanduser("~/.epassrc")
+    try:
+        with open(rc) as f:
+            content = f.read()
+    except OSError:
+        return
+    if "# === epass shell suite ===" not in content or f"# epass-rc-version: {EPASSRC_VERSION}\n" in content:
+        return
+    print(f"\n{C_WARNING}Your shell helpers in ~/.epassrc are from an older epass and still read the old store.{C_RESET}")
+    answer = input(f"{C_PROMPT}Update them now? [Y/n]: {C_RESET}").strip().lower()
+    if answer in ('n', 'no'):
+        return
+    install_shell_wrapper(exit_after=False)
+
+
+def migrate_legacy_store():
+    """
+    epass --migrate: copies entries from a store made by an older epass (gopass's
+    default location) into the epass store. Entries are chosen explicitly, never
+    deleted from the old store, and never printed.
+    """
+    _require_tty()
+    legacy_env = _legacy_env()
+
+    def gp(args, **kw):
+        return subprocess.run(['gopass'] + args, env=legacy_env, **kw)
+
+    legacy_path = ""
+    res = gp(['config'], capture_output=True, text=True)
+    for line in res.stdout.splitlines():
+        if line.strip().startswith('mounts.path') and '=' in line:
+            legacy_path = os.path.expanduser(line.split('=', 1)[1].strip())
+    if legacy_path and os.path.realpath(legacy_path).startswith(os.path.realpath(EPASS_HOME) + os.sep):
+        print(f"{C_ERROR}No separate old store found (gopass resolves to the epass store).{C_RESET}")
+        return
+
+    res = gp(['list', '--flat'], capture_output=True, text=True)
+    if res.returncode != 0:
+        print(f"{C_ERROR}Could not list the old store{C_RESET}{C_DIM}{(': ' + res.stderr.strip()) if res.stderr.strip() else ''}{C_RESET}")
+        return
+    entries = [l.strip() for l in res.stdout.splitlines() if l.strip() and not l.strip().startswith("healthcheck/")]
+    if not entries:
+        print(f"{C_WARNING}The old store has no entries.{C_RESET}")
+        return
+
+    print(f"\n{C_HEADER}Old gopass store:{C_RESET} {legacy_path or '(default location)'}")
+    print(f"{C_DIM}This may be your own store rather than an old epass one; pick only what belongs in epass.{C_RESET}")
+    for idx, e in enumerate(entries, 1):
+        print(f"  [{idx}] {e}")
+    choice = input(f"\n{C_PROMPT}Migrate which? [a=all, comma-separated numbers, q=quit]: {C_RESET}").strip().lower()
+    if choice in ('', 'q'):
+        return
+    if choice == 'a':
+        selected = entries
+    else:
+        try:
+            nums = [int(x) for x in choice.split(',')]
+            selected = [entries[n - 1] for n in nums if 1 <= n <= len(entries)]
+        except ValueError:
+            print(f"{C_ERROR}Invalid selection.{C_RESET}")
+            return
+    if not selected:
+        print(f"{C_ERROR}Nothing selected.{C_RESET}")
+        return
+
+    existing = {l.strip() for l in subprocess.run(['gopass', 'list', '--flat'], capture_output=True, text=True).stdout.splitlines()}
+    copied = 0
+    for e in selected:
+        if e in existing:
+            print(f" {C_WARNING}-{C_RESET} {e} {C_DIM}already in the epass store, skipped{C_RESET}")
+            continue
+        shown = gp(['show', e], capture_output=True)
+        if shown.returncode != 0 or not shown.stdout:
+            reason = shown.stderr.decode(errors='replace').strip().splitlines()
+            why = reason[-1][:160] if reason else ("empty entry" if shown.returncode == 0 else f"gopass exit status {shown.returncode}")
+            print(f" {C_ERROR}✗{C_RESET} {e} {C_DIM}could not be decrypted, skipped ({why}){C_RESET}")
+            continue
+        ins = subprocess.run(['gopass', 'insert', '--multiline', '--force', e],
+                             input=shown.stdout, capture_output=True)
+        if ins.returncode != 0:
+            print(f" {C_ERROR}✗{C_RESET} {e} {C_DIM}could not be stored: {ins.stderr.decode(errors='replace').strip()}{C_RESET}")
+            continue
+        if shown.stdout.startswith(b"# path:"):
+            _index_add(e)
+        print(f" {C_SUCCESS}✓{C_RESET} {e}")
+        copied += 1
+    print(f"\n{C_SUCCESS}Copied {copied} of {len(selected)} selected entries.{C_RESET}")
+    print(f"{C_DIM}The old store was not modified. Remove old entries yourself once you've checked the new ones.{C_RESET}\n")
 
 
 def store_in_gopass(text_blob):
@@ -881,8 +1736,13 @@ def store_in_gopass(text_blob):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="epass: Multi-line gopass storage for single-prompt eval loading.", add_help=False)
     parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("-V", "--version", action="version", version=f"epass {EPASS_VERSION}")
     parser.add_argument("--init", action="store_true", help="Install epass shell helpers into ~/.epassrc and include in ~/.bashrc or ~/.zshrc.")
     parser.add_argument("--reset", action="store_true", help="Wipe gopass stores and remove gopass@local GPG key identity.")
+    parser.add_argument("file", nargs="?", metavar="PATH", help="Store this config file verbatim (path, owner:group and mode recorded) instead of prompting for a paste; restore it later with eload.")
+    parser.add_argument("--migrate", action="store_true", help="Copy entries from a store made by an older epass (gopass's default location) into the epass store.")
+    parser.add_argument("--pick", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--restore", metavar="ENTRY", help=argparse.SUPPRESS)
     parser.add_argument("--ttl", type=parse_ttl_hours, default=None,
                          help="Inactivity cache timeout. Bare number = hours (default: 1 on first run; "
                               "otherwise sticks with whatever was last set). "
@@ -902,6 +1762,12 @@ if __name__ == "__main__":
     if args.reset:
         reset_epass()
 
+    if args.pick:
+        sys.exit(pick_entry_cli())
+
+    if args.restore:
+        restore_file_from_gopass(args.restore)
+
     # --ttl/--max-ttl are "sticky": if not explicitly passed this run, reuse
     # whatever was last configured in gpg-agent.conf (from a prior epass run)
     # instead of silently clobbering it back to the hardcoded default. The
@@ -912,9 +1778,16 @@ if __name__ == "__main__":
     resolved_max_ttl = args.max_ttl if args.max_ttl is not None else (configured_max_ttl if configured_max_ttl is not None else 4.0)
 
     try:
-        setup_gopass(ttl_hours=resolved_ttl, max_ttl_hours=resolved_max_ttl)
-        raw_paste = capture_masked_paste()
-        store_in_gopass(raw_paste)
+        want_migrate = setup_gopass(ttl_hours=resolved_ttl, max_ttl_hours=resolved_max_ttl, migrating=args.migrate)
+        refresh_stale_shell_helpers()
+        atexit.register(notify_if_shell_helpers_out_of_sync)
+        if args.migrate or want_migrate:
+            migrate_legacy_store()
+        elif args.file:
+            store_file_in_gopass(args.file)
+        else:
+            raw_paste = capture_masked_paste()
+            store_in_gopass(raw_paste)
     except KeyboardInterrupt:
         print(f"\n\n{C_WARNING}Operation aborted by user.{C_RESET}")
         sys.exit(0)
