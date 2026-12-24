@@ -35,6 +35,20 @@
 #          stderr), shared helpers for entry listing and prompts, smaller functions,
 #          code grouped into labelled sections.
 #
+#   1.1.0  A pasted line may carry the literal token ..|\n|.. which epass turns
+#          into a real newline, so several KEY=value pairs can be pasted on one
+#          line and are stored as separate lines.
+#
+#   1.2.0  epass chpass changes the passphrase of the gopass@local GPG key.
+#
+#   1.2.1  epass chpass refuses to be combined with other options instead of
+#          silently ignoring them (for example --reset chpass).
+#
+#   1.3.0  One option style: actions are flags only. "epass chpass" is now
+#          "epass --chpass". At most one action per run, and an action cannot
+#          be combined with PATH; --ttl/--max-ttl only go with a paste, a stored
+#          file or --migrate. Conflicts are an error instead of being ignored.
+#
 
 import locale
 import re
@@ -58,7 +72,7 @@ import stat
 # (store location or entry format, removed commands), MINOR for new features,
 # PATCH for fixes. Separate from EPASSRC_VERSION below, which is an internal
 # counter for the helper functions written to ~/.epassrc.
-EPASS_VERSION = "1.0.1"
+EPASS_VERSION = "1.3.0"
 
 # Chatty status lines ("already set", "store verified") only print with --verbose.
 VERBOSE = False
@@ -80,6 +94,10 @@ VALID_KEY = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 # Matches the whole line, so a normal KEY=value line is never reinterpreted.
 DOCKER_PAT = re.compile(r'^dckr_pat_[A-Za-z0-9_-]+$')
 DOCKER_PAT_KEY = "DOCKER_TOKEN"
+
+# In a pasted secret, this literal token stands for a newline, so several
+# KEY=value pairs can travel on one line:  A=1..|\n|..B=2  is stored as two lines.
+NEWLINE_TOKEN = "..|\\n|.."
 
 # Stored config files (epass PATH): the decrypted entry's first line is a header
 #   # path:/etc/strata-bot.cfg|root:adm|0640|sha256:<hex>
@@ -377,6 +395,119 @@ def ensure_gpg_identity(gnupg_home=None):
     finally:
         pass1 = None
         pass2 = None
+
+
+def _drop_agent_cache():
+    """Forgets every cached passphrase. Returns False if gpg-agent could not be told to."""
+    try:
+        res = subprocess.run(['gpg-connect-agent', 'reloadagent', '/bye'],
+                             capture_output=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return res.returncode == 0
+
+
+def _run_gpg_in_pty(args, old, new):
+    """Runs gpg on a pseudo-terminal and answers its passphrase prompts.
+
+    gpg's --passphrase-fd supplies a single passphrase, but --change-passphrase
+    needs two (current, then new), so gpg's own prompts are answered over a pty.
+    Nothing secret is ever placed on a command line. The first prompt gets the
+    current passphrase and every later one gets the new passphrase.
+    Returns (exit_code, gpg_output).
+    """
+    import pty
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ["LC_ALL"] = "C"
+        try:
+            os.execvp("gpg", ["gpg", *args])
+        finally:
+            os._exit(127)
+    out = b""
+    answered = 0
+    while True:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out += chunk
+        prompts = out.lower().count(b"passphrase:")
+        while answered < prompts:
+            os.write(fd, ((old if answered == 0 else new) + "\n").encode())
+            answered += 1
+    os.close(fd)
+    _, status = os.waitpid(pid, 0)
+    return os.waitstatus_to_exitcode(status), out.decode(errors="replace")
+
+
+def _passphrase_works(passphrase):
+    """True if the passphrase unlocks the gopass@local key (checked with a throwaway signature)."""
+    import tempfile
+    if not _drop_agent_cache():
+        return False
+    with tempfile.TemporaryDirectory() as tmp:
+        probe = os.path.join(tmp, "probe")
+        with open(probe, "w") as f:
+            f.write("epass\n")
+        res = subprocess.run(
+            ['gpg', '--batch', '--yes', '--pinentry-mode', 'loopback', '--passphrase-fd', '0',
+             '--local-user', 'gopass@local', '--detach-sign', '--output', os.path.join(tmp, "sig"), probe],
+            input=passphrase + "\n", text=True, capture_output=True)
+    _drop_agent_cache()
+    return res.returncode == 0
+
+
+def change_passphrase():
+    """epass --chpass: changes the passphrase of the gopass@local GPG key.
+
+    The store does not need re-encrypting: only the key's passphrase changes,
+    not the key itself. Passphrases are read with getpass and handed to gpg
+    over a pty, never on a command line.
+    """
+    _require_tty()
+    have_key = subprocess.run(['gpg', '--list-secret-keys', 'gopass@local'],
+                              capture_output=True).returncode == 0
+    if not have_key:
+        die(f"{C_ERROR}There is no gopass@local key to change. Run epass first to create one.{C_RESET}")
+
+    old = getpass.getpass(f"{C_PROMPT}Current passphrase: {C_RESET}")
+    if not _passphrase_works(old):
+        die(f"{C_ERROR}That is not the current passphrase (or gpg-agent could not be reached). Nothing was changed.{C_RESET}")
+
+    while True:
+        new = getpass.getpass(f"{C_PROMPT}New passphrase: {C_RESET}")
+        if not new:
+            eprint(f"{C_ERROR}Passphrase cannot be empty.{C_RESET}")
+            continue
+        if new == old:
+            eprint(f"{C_ERROR}The new passphrase is the same as the current one.{C_RESET}")
+            continue
+        if new != getpass.getpass(f"{C_PROMPT}Confirm new passphrase: {C_RESET}"):
+            eprint(f"{C_ERROR}Passphrases do not match. Please try again.{C_RESET}")
+            continue
+        break
+
+    # With a passphrase cached gpg would not ask for the current one, and the
+    # prompts would shift. _passphrase_works() emptied the cache already.
+    code, output = _run_gpg_in_pty(['--pinentry-mode', 'loopback', '--change-passphrase', 'gopass@local'], old, new)
+    old = None
+
+    if code != 0 or not _passphrase_works(new):
+        detail = "\n".join(l.strip() for l in output.splitlines() if l.lstrip().startswith("gpg:"))
+        eprint(f"{C_ERROR}Could not change the passphrase.{C_RESET}" + (f"\n{detail}" if detail else ""))
+        # Say which passphrase applies, so nobody is left guessing.
+        if code != 0:
+            eprint(f"{C_WARNING}gpg reported an error, so the current passphrase should be unchanged.{C_RESET}")
+        else:
+            eprint(f"{C_WARNING}gpg reported success but the new passphrase did not verify. "
+                   f"Try the new one first, then the old one.{C_RESET}")
+        sys.exit(1)
+
+    print(f"{C_SUCCESS}✓ Passphrase changed. Cached passphrases were dropped; the next eload will ask for the new one.{C_RESET}")
+    sys.exit(0)
 
 
 def disable_gopass_autosync():
@@ -1266,8 +1397,10 @@ def parse_paste_blob(text_blob):
     """Returns (variables, skipped, detected).
 
     detected lists the keys that were inferred rather than pasted, currently
-    only DOCKER_TOKEN for a bare dckr_pat_ token.
+    only DOCKER_TOKEN for a bare dckr_pat_ token. The NEWLINE_TOKEN is expanded
+    to a real newline first.
     """
+    text_blob = text_blob.replace(NEWLINE_TOKEN, "\n")
     variables = []
     skipped = []
     detected = []
@@ -1778,6 +1911,7 @@ if __name__ == "__main__":
     parser.add_argument("-V", "--version", action="version", version=f"epass {EPASS_VERSION}")
     parser.add_argument("--init", action="store_true", help="Install epass shell helpers into ~/.epassrc and include in ~/.bashrc or ~/.zshrc.")
     parser.add_argument("--reset", action="store_true", help="Wipe gopass stores and remove gopass@local GPG key identity.")
+    parser.add_argument("--chpass", action="store_true", help="Change the passphrase of the gopass@local GPG key.")
     parser.add_argument("file", nargs="?", metavar="PATH", help="Store this config file verbatim (path, owner:group and mode recorded) instead of prompting for a paste; restore it later with eload.")
     parser.add_argument("--migrate", action="store_true", help="Copy entries from a store made by an older epass (gopass's default location) into the epass store.")
     parser.add_argument("--pick", action="store_true", help=argparse.SUPPRESS)
@@ -1795,6 +1929,21 @@ if __name__ == "__main__":
 
     if args.help:
         print_custom_help_and_exit(parser)
+
+    # Actions are flags and exclusive: one per run, never together with PATH.
+    actions = [name for name, given in (("--init", args.init), ("--reset", args.reset),
+                                        ("--migrate", args.migrate), ("--chpass", args.chpass),
+                                        ("--pick", args.pick), ("--restore", bool(args.restore)))
+               if given]
+    if len(actions) > 1:
+        parser.error(f"{' and '.join(actions)} cannot be used together")
+    if actions and args.file:
+        parser.error(f"{actions[0]} cannot be combined with PATH")
+    if actions and actions[0] != "--migrate" and (args.ttl is not None or args.max_ttl is not None):
+        parser.error(f"--ttl and --max-ttl do not apply to {actions[0]}")
+
+    if args.chpass:
+        change_passphrase()
 
     if args.init:
         install_shell_wrapper()

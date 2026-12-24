@@ -1,0 +1,4 @@
+# Test dependencies for epass (pip install -r epass/requirements-dev.txt)
+pytest>=7
+pexpect>=4.8
+pyte>=0.8
